@@ -5,38 +5,59 @@
 #include <godot_cpp/classes/array_mesh.hpp>
 #include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/godot.hpp>
-#include <map>
+#include <functional>
+#include <unordered_map>
 
 namespace lightmap {
 using namespace godot;
 
 struct Vertex {
     Vector3 position, normal;
-    Vector2 uv; // Pixel centers are integers.
+    Vector2 uv; // Atlas UV2; pixel centers are integers.
+    Vector2 uv1;
+    Vector4 tangent;
 };
 
 // std430 layout: one vertex shared by every triangle referencing it.
 struct SampleVertex {
     Vector4 position; // World space.
-    Vector4 uv;       // UV2 in atlas pixel coordinates.
+    Vector4 uv;       // UV1.xy; atlas UV2.xy in zw.
+    Vector4 normal;   // World-space shading normal.
+    Vector4 tangent;  // World-space tangent and handedness.
 };
-struct SampleFace {
-    uint32_t a, b, c, flip;
+struct SampleTri {
+    uint32_t a, b, c, material_and_uv2;
 };
-static_assert(sizeof(SampleVertex) == 32 && sizeof(SampleFace) == 16);
+// The high bit marks triangles without UV2; the remaining bits are the material ID.
+constexpr uint32_t NO_UV2 = uint32_t(1) << 31;
+static_assert(sizeof(SampleVertex) == 64 && sizeof(SampleTri) == 16);
+
+// Edge lookup compares exact vertex positions; hashing must do the same.
+struct EdgeHash {
+    size_t operator()(const std::pair<Vector3, Vector3> &edge) const {
+        std::hash<real_t> hash_coordinate;
+        size_t hash = 0;
+        constexpr size_t MULTIPLIER = 31;
+        for (const Vector3 &p : {edge.first, edge.second})
+            for (real_t coordinate : {p.x, p.y, p.z})
+                hash = hash * MULTIPLIER + hash_coordinate(coordinate);
+        return hash;
+    }
+};
 
 struct Atlas {
     int w, h;
     Pixels pixels;
-    PackedVector3Array faces, hit_data;
+    PackedVector3Array positions;
+    std::vector<uint32_t> indices;
     std::vector<SampleVertex> sample_vertices;
-    std::vector<SampleFace> sample_faces;
-    bool casts_shadow = true;
+    std::vector<SampleTri> sample_tris;
+    bool has_uv2 = true;
+    uint32_t material_id = 0;
     Transform3D world;
-    Basis normal_matrix;
     std::vector<uint8_t> covered;
     SeamSystem seams;
-    std::map<std::pair<Vector3, Vector3>, std::pair<Vertex, Vertex>> open_edges;
+    std::unordered_map<std::pair<Vector3, Vector3>, std::pair<Vertex, Vertex>, EdgeHash> open_edges;
 
     Atlas(int width, int height) : w(width), h(height), pixels(w * h), covered(w * h), seams(w, h) {}
 
@@ -57,32 +78,18 @@ struct Atlas {
     bool triangle(Vertex a, Vertex b, Vertex c, uint32_t ia, uint32_t ib, uint32_t ic) {
         // Godot uses clockwise front faces. Shading normals only classify seams.
         Vector3 normal = (c.position - a.position).cross(b.position - a.position).normalized();
-        // Keep BLAS primitive order and the matching UVs together, before
-        // rasterization can swap winding or discard a degenerate UV triangle.
-        if (casts_shadow && !normal.is_zero_approx()) {
-            for (const Vertex *v : {&a, &b, &c})
-                faces.push_back(world.xform(v->position));
-            hit_data.push_back(normal_matrix.xform(normal).normalized());
-            hit_data.push_back(Vector3(a.uv.x, a.uv.y, b.uv.x));
-            hit_data.push_back(Vector3(b.uv.y, c.uv.x, c.uv.y));
-        }
+        if (normal.is_zero_approx()) return false;
+        // No second triangle list: the BLAS primitive ID is the index here.
+        for (uint32_t i : {ia, ib, ic}) indices.push_back(i);
         float area = (b.uv - a.uv).cross(c.uv - a.uv);
-        if (area == 0 || normal.is_zero_approx())
-            return false;
+        bool receiver = has_uv2 && area != 0.0f;
+        sample_tris.push_back({ia, ib, ic, material_id | (receiver ? 0u : NO_UV2)});
+        if (!receiver) return false;
         for (Vertex *v : {&a, &b, &c})
-            if (v->normal.is_zero_approx())
-                v->normal = normal;
+            if (v->normal.is_zero_approx()) v->normal = normal;
         edge(a, b);
         edge(b, c);
         edge(c, a);
-        if (area < 0) {
-            std::swap(b, c);
-            std::swap(ib, ic);
-        }
-        // UV winding may differ from geometry winding; preserve the original
-        // face normal even after swapping UV vertices and under mirrored transforms.
-        bool flip = (world.basis.determinant() < 0) != (area < 0);
-        sample_faces.push_back({ia, ib, ic, uint32_t(flip)});
         return true;
     }
 
@@ -116,36 +123,49 @@ class SunAtlasBaker : public RefCounted {
                                     &SunAtlasBaker::bake);
     }
 
-    static bool rasterize(Atlas &atlas, const Ref<ArrayMesh> &mesh, Rect2i rect, Transform3D world) {
-        ERR_FAIL_COND_V(mesh.is_null() || !rect.has_area() || !Rect2i(0, 0, atlas.w, atlas.h).encloses(rect), false);
+    static bool rasterize(Atlas &atlas, const Ref<Mesh> &mesh, Rect2i rect, Transform3D world, const PackedInt32Array &material_ids) {
+        ERR_FAIL_COND_V(mesh.is_null() || (atlas.has_uv2 && (!rect.has_area() || !Rect2i(0, 0, atlas.w, atlas.h).encloses(rect))), false);
+        ERR_FAIL_COND_V(material_ids.size() != mesh->get_surface_count(), false);
         ERR_FAIL_COND_V(world.basis.determinant() == 0, false);
         atlas.world = world;
-        atlas.normal_matrix = world.basis.inverse().transposed();
         // Match edges across surfaces, but never across unrelated instances.
         atlas.open_edges.clear();
         int triangles = 0;
         for (int s = 0; s < mesh->get_surface_count(); ++s) {
-            if (mesh->surface_get_primitive_type(s) != Mesh::PRIMITIVE_TRIANGLES)
+            Ref<ArrayMesh> array_mesh = mesh;
+            if (array_mesh.is_valid() && array_mesh->surface_get_primitive_type(s) != Mesh::PRIMITIVE_TRIANGLES)
                 continue;
             Array arrays = mesh->surface_get_arrays(s);
             PackedVector3Array positions = arrays[Mesh::ARRAY_VERTEX];
             PackedVector3Array normals = arrays[Mesh::ARRAY_NORMAL];
             PackedVector2Array uv = arrays[Mesh::ARRAY_TEX_UV2];
+            PackedVector2Array uv1 = arrays[Mesh::ARRAY_TEX_UV];
+            PackedFloat32Array tangents = arrays[Mesh::ARRAY_TANGENT];
             PackedInt32Array indices = arrays[Mesh::ARRAY_INDEX];
-            ERR_FAIL_COND_V_MSG(uv.size() != positions.size(), false,
+            ERR_FAIL_COND_V_MSG(atlas.has_uv2 && uv.size() != positions.size(), false,
                                 "Generate lightmap UV2 before baking.");
+            ERR_FAIL_COND_V_MSG(!uv1.is_empty() && uv1.size() != positions.size(), false, "Invalid UV1 array.");
+            ERR_FAIL_COND_V_MSG(!tangents.is_empty() && tangents.size() != positions.size() * 4, false, "Invalid tangents.");
+            atlas.material_id = uint32_t(material_ids[s]);
             std::vector<Vertex> vertices(positions.size());
             for (int i = 0; i < positions.size(); ++i) {
-                ERR_FAIL_COND_V_MSG(!uv[i].is_finite() || uv[i].x < 0 || uv[i].x > 1 || uv[i].y < 0 ||
-                                        uv[i].y > 1,
-                                    false, "UV2 must be inside the atlas.");
+                if (atlas.has_uv2)
+                    ERR_FAIL_COND_V_MSG(!uv[i].is_finite() || uv[i].x < 0 || uv[i].x > 1 || uv[i].y < 0 ||
+                                            uv[i].y > 1, false, "UV2 must be inside the atlas.");
                 vertices[i] = {positions[i], normals.is_empty() ? Vector3() : normals[i].normalized(),
-                               Vector2(rect.position) + uv[i] * Vector2(rect.size) - Vector2(0.5, 0.5)};
+                               atlas.has_uv2 ? Vector2(rect.position) + uv[i] * Vector2(rect.size) - Vector2(0.5, 0.5) : Vector2(),
+                               uv1.is_empty() ? Vector2() : uv1[i],
+                               tangents.is_empty() ? Vector4() : Vector4(tangents[4*i], tangents[4*i+1], tangents[4*i+2], tangents[4*i+3])};
             }
             const uint32_t base = atlas.sample_vertices.size();
             for (const Vertex &v : vertices) {
                 Vector3 p = world.xform(v.position);
-                atlas.sample_vertices.push_back({Vector4(p.x, p.y, p.z, 0), Vector4(v.uv.x, v.uv.y, 0, 0)});
+                Vector3 n = world.basis.inverse().transposed().xform(v.normal).normalized();
+                Vector3 t = world.basis.xform(Vector3(v.tangent.x, v.tangent.y, v.tangent.z)).normalized();
+                float handedness = v.tangent.w * (world.basis.determinant() < 0 ? -1.0f : 1.0f);
+                atlas.sample_vertices.push_back({Vector4(p.x, p.y, p.z, 0), Vector4(v.uv1.x, v.uv1.y, v.uv.x, v.uv.y),
+                                                 Vector4(n.x, n.y, n.z, 0), Vector4(t.x, t.y, t.z, handedness)});
+                atlas.positions.push_back(p);
             }
             int count = indices.is_empty() ? positions.size() : indices.size();
             auto index = [&](int i) { return uint32_t(indices.is_empty() ? i : indices[i]); };
@@ -154,7 +174,7 @@ class SunAtlasBaker : public RefCounted {
                                              base + index(i), base + index(i + 1), base + index(i + 2));
             }
         }
-        return triangles > 0;
+        return atlas.has_uv2 ? triangles > 0 : true;
     }
 
   public:
@@ -165,16 +185,18 @@ class SunAtlasBaker : public RefCounted {
         Atlas atlas(size.x, size.y);
         for (int i = 0; i < tiles.size(); ++i) {
             Dictionary tile = tiles[i];
-            atlas.casts_shadow = tile.get("casts_shadow", true);
-            ERR_FAIL_COND_V_MSG(!rasterize(atlas, tile["mesh"], tile["rect"], tile["world"]), Dictionary(),
+            atlas.has_uv2 = !bool(tile.get("shadow_only", false));
+            ERR_FAIL_COND_V_MSG(!rasterize(atlas, tile["mesh"], tile.get("rect", Rect2i()), tile["world"], tile["material_ids"]), Dictionary(),
                                 "Failed to rasterize mesh " + String(tile["path"]));
         }
-        PackedByteArray vertices, indices;
+        PackedByteArray vertices, tris, indices;
         vertices.resize(atlas.sample_vertices.size() * sizeof(SampleVertex));
-        indices.resize(atlas.sample_faces.size() * sizeof(SampleFace));
+        tris.resize(atlas.sample_tris.size() * sizeof(SampleTri));
+        indices.resize(atlas.indices.size() * sizeof(uint32_t));
         std::memcpy(vertices.ptrw(), atlas.sample_vertices.data(), vertices.size());
-        std::memcpy(indices.ptrw(), atlas.sample_faces.data(), indices.size());
-        Dictionary result = shade.call(vertices, indices, size, atlas.faces, atlas.hit_data);
+        std::memcpy(tris.ptrw(), atlas.sample_tris.data(), tris.size());
+        std::memcpy(indices.ptrw(), atlas.indices.data(), indices.size());
+        Dictionary result = shade.call(vertices, tris, size, atlas.positions, indices);
         ERR_FAIL_COND_V_MSG(!result.has("lighting") || !result.has("location_bitmasks"), Dictionary(), "Lightmap trace failed.");
         PackedVector3Array lighting = result["lighting"];
         PackedInt64Array masks = result["location_bitmasks"];

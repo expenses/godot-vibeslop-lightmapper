@@ -35,6 +35,7 @@ func textured() -> ORMMaterial3D:
         orm.set_pixel(0, y, Color8(255, 180, 0))
         orm.set_pixel(1, y, Color8(255, 110, 255))
     mat.texture_filter = BaseMaterial3D.TEXTURE_FILTER_NEAREST
+    mat.metallic = 1.0 # glTF metallic factor; the texture's blue channel multiplies it.
     mat.albedo_texture = ImageTexture.create_from_image(base)
     mat.orm_texture = ImageTexture.create_from_image(orm)
     return mat
@@ -78,6 +79,57 @@ func run() -> void:
         var mean := sum / float(rect.get_area())
         results[name] = [mean.x, mean.y, mean.z]
         print(name, ": ", mean)
+    # Smooth vertex normals vary over the wall, independent of its flat geometry.
+    var original_mesh := wall.mesh
+    var smooth_arrays := original_mesh.surface_get_arrays(0)
+    var normals := PackedVector3Array()
+    for vertex: Vector3 in smooth_arrays[Mesh.ARRAY_VERTEX]:
+        normals.append(Vector3(0.55 + 0.25 * vertex.x, 1.0, 0.0).normalized())
+    smooth_arrays[Mesh.ARRAY_NORMAL] = normals
+    var smooth_mesh := ArrayMesh.new()
+    smooth_mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, smooth_arrays)
+    smooth_mesh.lightmap_size_hint = Vector2i(64, 64)
+    wall.mesh = smooth_mesh
+    wall.material_override = cases.matte
+    var smooth_baker := SceneBake.new()
+    var smooth_result := smooth_baker.bake(scene)
+    assert(not smooth_result.is_empty())
+    var smooth_rect: Rect2i = smooth_baker.tiles[0].rect
+    var smooth_sum := Vector3.ZERO
+    for y in range(smooth_rect.position.y, smooth_rect.end.y):
+        for x in range(smooth_rect.position.x, smooth_rect.end.x):
+            var c: Color = smooth_result.image.get_pixel(x, y)
+            smooth_sum += Vector3(c.r, c.g, c.b) - Vector3.ONE * 0.6
+    var smooth_mean := smooth_sum / float(smooth_rect.get_area())
+    results["smooth_normals"] = [smooth_mean.x, smooth_mean.y, smooth_mean.z]
+    print("smooth_normals: ", smooth_mean)
+    wall.mesh = original_mesh
     var file := FileAccess.open(OS.get_cmdline_user_args()[0], FileAccess.WRITE)
     file.store_string(JSON.stringify(results))
+    # No UV2 on this shadow-only reflector: its UV1 material must still bounce.
+    var arrays := wall.mesh.surface_get_arrays(0)
+    arrays[Mesh.ARRAY_TEX_UV2] = null
+    var unwrapped := ArrayMesh.new()
+    unwrapped.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+    wall.mesh = unwrapped
+    wall.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY
+    wall.material_override = cases.matte
+    var shadow_bake := SceneBake.new().bake(scene)
+    assert(not shadow_bake.is_empty(), "Shadow-only geometry without UV2 must bake")
+    var brightness := 0.0
+    for y in shadow_bake.image.get_height():
+        for x in shadow_bake.image.get_width():
+            brightness += maxf(0.0, shadow_bake.image.get_pixel(x, y).r - 0.6)
+    assert(brightness > 0.01, "Shadow-only reflector should not bounce black")
+    print("Non-UV2 shadow-only bounce passed")
+    # Flip only the face winding. Hits from the receiver are now back-face hits.
+    wall.transform = Transform3D(Basis(Vector3.UP, Vector3.RIGHT, Vector3.BACK), Vector3(1, 1, 0))
+    var back_bake := SceneBake.new().bake(scene)
+    assert(not back_bake.is_empty(), "Back-face geometry must still bake")
+    var back_brightness := 0.0
+    for y in back_bake.image.get_height():
+        for x in back_bake.image.get_width():
+            back_brightness += maxf(0.0, back_bake.image.get_pixel(x, y).r - 0.6)
+    assert(back_brightness > 0.01, "Back-face hits should not bounce black")
+    print("Back-face bounce passed")
     quit()

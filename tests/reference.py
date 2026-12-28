@@ -36,7 +36,7 @@ def compare(folder):
         vertices_bytes, indices_bytes = map(int, np.fromfile(f, "<u4", 2))
         masks = np.fromfile(f, "<u8", w*h)
         ids = np.fromfile(f, "<u4", w*h*64).reshape(-1, 64)
-        vertices = np.fromfile(f, "<f4", vertices_bytes // 4).reshape(-1, 2, 4)
+        vertices = np.fromfile(f, "<f4", vertices_bytes // 4).reshape(-1, 4, 4)
         triangles = np.fromfile(f, "<u4", indices_bytes // 4).reshape(-1, 4)
         actual = np.fromfile(f, "<f4").reshape(-1, 3)
     mesh = mi.Mesh("occluders", np.arange(count, dtype=np.uint32).reshape(-1, 3), faces,
@@ -56,17 +56,30 @@ def compare(folder):
         bits = [i for i in range(64) if (int(masks[pixel]) >> i) & 1]
         value = np.zeros(3)
         for bit in bits:
-            ia, ib, ic, flip = triangles[ids[pixel, bit] - 1]
+            ia, ib, ic = triangles[ids[pixel, bit] - 1, :3]
             a, b, c = vertices[[ia, ib, ic]]
-            e0, e1 = b[1, :2] - a[1, :2], c[1, :2] - a[1, :2]
-            rel = np.array([x, y]) + sample_offset(bit) - a[1, :2]
+            e0, e1 = b[1, 2:4] - a[1, 2:4], c[1, 2:4] - a[1, 2:4]
+            rel = np.array([x, y]) + sample_offset(bit) - a[1, 2:4]
             area = np.linalg.det(np.stack([e0, e1], axis=1))
             w1 = np.linalg.det(np.stack([rel, e1], axis=1)) / area
             w2 = np.linalg.det(np.stack([e0, rel], axis=1)) / area
-            pos = (1 - w1 - w2)*a[0, :3] + w1*b[0, :3] + w2*c[0, :3]
-            n = np.cross(c[0, :3]-a[0, :3], b[0, :3]-a[0, :3])
-            n = n / np.linalg.norm(n) * (-1 if flip else 1)
-            origin = offset_ray(pos, n).astype('f')
+            weights = np.array([1 - w1 - w2, w1, w2])
+            points = np.stack([a[0, :3], b[0, :3], c[0, :3]])
+            vertex_normals = np.stack([a[2, :3], b[2, :3], c[2, :3]])
+            pos = weights @ points
+            geom = np.cross(points[2] - points[0], points[1] - points[0])
+            geom /= np.linalg.norm(geom)
+            for i in range(3):
+                if np.linalg.norm(vertex_normals[i]) == 0:
+                    vertex_normals[i] = geom
+            n = weights @ vertex_normals
+            n /= np.linalg.norm(n)
+            # Same Ray Tracing Gems II shadow-terminator projection as the shader.
+            corrected = pos.copy()
+            for weight, vertex, normal in zip(weights, points, vertex_normals):
+                delta = pos - vertex
+                corrected += weight * (delta - min(0, np.dot(delta, normal)) * normal)
+            origin = offset_ray(corrected, geom).astype('f')
             cosine = max(0, np.dot(n, direction))
             if cosine:
                 ray = mi.Ray3f(mi.Point3f(origin), mi.Vector3f(direction))

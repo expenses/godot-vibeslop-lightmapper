@@ -35,17 +35,18 @@ ray = mi.Ray3f(origin, dr.normalize(mi.Point3f(1, y, z) - origin))
 si = scene.ray_intersect(ray)
 assert dr.all(si.is_valid())
 light, power = scene.sample_emitter_direction(si, sampler.next_2d(), True)
-wi, wo = si.wi, si.to_local(light.d)
-h = dr.normalize(wi + wo)
+wi = si.wi
 # Project wall area to solid angle and include floor cosine.
 weight = power * (4 * wi.z * ray.d.y / dr.square(si.t))
 
 
-def reflected(base, metallic, roughness):
+def reflected(base, metallic, roughness, hit=si):
     # Mitsuba's principled material has Disney diffuse, not glTF's Lambert
     # term. Use its diffuse BSDF and GGX distribution with glTF lobe weights.
+    wi, wo = hit.wi, hit.to_local(light.d)
+    h = dr.normalize(wi + wo)
     diffuse = mi.load_dict({"type": "diffuse", "reflectance": {"type": "rgb", "value": base}})
-    lambert = diffuse.eval(mi.BSDFContext(), si, wo)
+    lambert = diffuse.eval(mi.BSDFContext(), hit, wo)
     ggx = mi.MicrofacetDistribution(mi.MicrofacetType.GGX, roughness**2)
     g1 = ggx.smith_g1(wi, h)
     g2 = ggx.smith_g1(wo, h)
@@ -70,10 +71,24 @@ cases = {
                           reflected(srgb([200, 80, 20]), 0, 180/255),
                           reflected(srgb([50, 180, 240]), 1, 110/255)),
 }
+# Independent smooth-normal reference: a Mitsuba mesh with interpolated vertex
+# normals. The geometry remains a planar wall; only the shading normal varies.
+positions = np.array([[1, 0, -1], [1, 2, -1], [1, 0, 1], [1, 2, 1]], dtype=np.float32)
+faces = np.array([[0, 2, 1], [2, 3, 1]], dtype=np.uint32)
+normals = np.array([[-1, 0.3, 0], [-1, 0.8, 0], [-1, 0.3, 0], [-1, 0.8, 0]], dtype=np.float32)
+normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+smooth_mesh = mi.Mesh("smooth_wall", faces, positions, normals, np.empty((0, 2), dtype=np.float32))
+smooth_scene = mi.load_dict({"type": "scene", "wall": smooth_mesh})
+smooth_si = smooth_scene.ray_intersect(ray)
+# A handful of rays land exactly on a mesh edge; their contribution is zero.
+assert dr.mean(dr.select(smooth_si.is_valid(), mi.Float(1), mi.Float(0))) > 0.999
+smooth_weight = power * (4 * ray.d.x * ray.d.y / dr.square(smooth_si.t))
+smooth_response = reflected([0.8, 0.2, 0.05], 0, 1, smooth_si)
 observed = json.loads(Path(sys.argv[1]).read_text())
 errors = []
-for name, response in cases.items():
-    reference = np.array(dr.mean(weight * response, axis=1)).reshape(3)
+for name, response in {**cases, "smooth_normals": smooth_response}.items():
+    reference_weight = smooth_weight if name == "smooth_normals" else weight
+    reference = np.array(dr.mean(reference_weight * response, axis=1)).reshape(3)
     actual = np.array(observed[name])
     error = np.linalg.norm(actual - reference) / np.linalg.norm(reference)
     print(f"{name:12} Mitsuba {reference.round(5)} GPU {actual.round(5)} relative RGB error {error:.2%}")

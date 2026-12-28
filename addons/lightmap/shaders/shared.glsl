@@ -6,3 +6,20 @@ vec2 sample_offset(uint bit) {
     vec2 jitter = fract(vec2(0.5) + float(bit + 1u) * vec2(inv_g, inv_g2));
     return (vec2(bit & 7u, bit >> 3u) + jitter) * 0.125 - 0.5;
 }
+
+// High bit of a triangle's material word: no lightmap UV2; its material ID remains valid.
+const uint NO_UV2 = 1u << 31;
+
+float cross2(vec2 a, vec2 b) {
+    return a.x * b.y - a.y * b.x;
+}
+
+vec3 barycentrics2d(vec2 point, vec2 a, vec2 b, vec2 c) {
+    vec2 ab = b - a;
+    vec2 ac = c - a;
+    vec2 ap = point - a;
+    float area = cross2(ab, ac);
+    float wb = cross2(ap, ac) / area;
+    float wc = cross2(ab, ap) / area;
+    return vec3(1.0 - wb - wc, wb, wc);
+}

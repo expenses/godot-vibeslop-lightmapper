@@ -6,10 +6,12 @@ const TEXEL_SIZE := 0.1
 var sun := SunBake.new()
 var light: DirectionalLight3D
 var tiles: Array[Dictionary] = []
+var occluders: Array[Dictionary] = []
 var _prepared := {}
 
 func bake(root: Node, capture := Callable()) -> Dictionary:
     tiles.clear()
+    occluders.clear()
     _prepared.clear()
     var lights := root.find_children("*", "DirectionalLight3D", true, false)
     if root is DirectionalLight3D:
@@ -52,18 +54,22 @@ func bake(root: Node, capture := Callable()) -> Dictionary:
     if size.x > 8192 or size.y > 8192:
         push_error("Scene exceeds the 8192px atlas limit.")
         return {}
-    if sun.sample_count > 0 and not sun.bake_materials(tiles, size):
-        return {}
-    return SunAtlasBaker.bake(tiles, size, capture if capture.is_valid() else sun.shade)
+    return SunAtlasBaker.bake(tiles + occluders, size, capture if capture.is_valid() else sun.shade)
 
 func _add(node: Node3D, mesh: Mesh, world: Transform3D, path: String) -> bool:
     if world.basis.determinant() == 0.0 or mesh.get_surface_count() == 0:
         return true
     var geometry := node as GeometryInstance3D
-    if geometry and geometry.cast_shadow == GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY:
-        sun.blockers.append_array(world * mesh.get_faces())
+    if geometry and geometry.cast_shadow == GeometryInstance3D.SHADOW_CASTING_SETTING_OFF:
+        push_error("Non-shadow-casting mesh is not supported: " + path)
+        return false
+    var shadow_only := geometry and geometry.cast_shadow == GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY
+    if shadow_only:
+        var shadow_ids := _material_ids(node, mesh, path)
+        if shadow_ids.is_empty():
+            return false
+        occluders.append({"path": path, "mesh": mesh, "world": world, "shadow_only": true, "material_ids": shadow_ids})
         return true
-    var casts := not geometry or geometry.cast_shadow != GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
     var scale_factor := geometry.gi_lightmap_texel_scale if geometry else 1.0
     var key := [mesh, world.basis.get_scale().abs(), scale_factor]
     if not _prepared.has(key):
@@ -72,9 +78,43 @@ func _add(node: Node3D, mesh: Mesh, world: Transform3D, path: String) -> bool:
     if prepared.is_empty():
         push_error("Could not prepare lightmap UV2 for " + path)
         return false
-    tiles.append({"path": path, "node": node, "mesh": prepared.mesh, "world": world, "casts_shadow": casts,
-        "rect": Rect2i(Vector2i.ZERO, prepared.size)})
+    var ids := _material_ids(node, prepared.mesh, path)
+    if ids.is_empty():
+        return false
+    tiles.append({"path": path, "node": node, "mesh": prepared.mesh, "world": world,
+        "material_ids": ids, "rect": Rect2i(Vector2i.ZERO, prepared.size)})
     return true
+
+func _material_ids(node: Node3D, mesh: Mesh, path: String) -> PackedInt32Array:
+    var ids := PackedInt32Array()
+    for i in mesh.get_surface_count():
+        var material: Material = null
+        if node is MeshInstance3D:
+            material = node.get_active_material(i)
+        elif node is GeometryInstance3D:
+            material = node.material_override
+        if material == null:
+            material = mesh.surface_get_material(i)
+        if material is BaseMaterial3D:
+            var mat := material as BaseMaterial3D
+            var needs_uv1 := mat.albedo_texture != null or mat.metallic_texture != null or \
+                mat.roughness_texture != null or mat.orm_texture != null or mat.normal_enabled
+            if needs_uv1:
+                var arrays := mesh.surface_get_arrays(i)
+                var uv1: PackedVector2Array = arrays[Mesh.ARRAY_TEX_UV] if arrays[Mesh.ARRAY_TEX_UV] != null else PackedVector2Array()
+                if uv1.is_empty():
+                    push_error("Textured mesh needs UV1: %s surface %d" % [path, i])
+                    return PackedInt32Array()
+                if mat.normal_enabled:
+                    var tangents: PackedFloat32Array = arrays[Mesh.ARRAY_TANGENT]
+                    if tangents.is_empty():
+                        push_error("Normal-mapped mesh needs tangents: %s surface %d" % [path, i])
+                        return PackedInt32Array()
+        var id := sun.add_material(material, "%s surface %d" % [path, i])
+        if id < 0:
+            return PackedInt32Array()
+        ids.append(id)
+    return ids
 
 func _prepare(source: Mesh, world: Transform3D, scale_factor: float) -> Dictionary:
     var size := source.get_lightmap_size_hint()

@@ -60,6 +60,15 @@ func run() -> void:
     DirAccess.make_dir_recursive_absolute(output_dir)
     var scene: Node = load(args[1]).instantiate() if args.size() > 1 else fixture()
     root.add_child(scene)
+    # The direct-visibility reference evaluates geometry normals, not normal maps.
+    if args.size() > 1:
+        for node in scene.find_children("*", "MeshInstance3D", true, false):
+            for surface in node.mesh.get_surface_count():
+                var mat := node.get_active_material(surface) as BaseMaterial3D
+                if mat and mat.normal_enabled:
+                    var flat := mat.duplicate() as BaseMaterial3D
+                    flat.normal_enabled = false
+                    node.set_surface_override_material(surface, flat)
     baker.sample_count = 0 # Direct visibility regression, independent of indirect sampling.
     var result := scene_bake.bake(scene, capture)
     if args.size() == 1 and scene_bake.tiles.size() != 5:
@@ -71,12 +80,14 @@ func run() -> void:
     print(result)
     quit()
 
-func capture(vertices: PackedByteArray, indices: PackedByteArray, size: Vector2i, faces: PackedVector3Array, hits: PackedVector3Array) -> Dictionary:
-    var traced := baker.shade(vertices, indices, size, faces, hits)
+func capture(vertices: PackedByteArray, tris: PackedByteArray, size: Vector2i, positions: PackedVector3Array, indices: PackedByteArray) -> Dictionary:
+    var traced := baker.shade(vertices, tris, size, positions, indices)
     if traced.is_empty():
         return {}
     var raw: PackedVector3Array = traced.lighting
-    faces.append_array(baker.blockers)
+    var faces := PackedVector3Array()
+    for i in indices.size() / 4:
+        faces.append(positions[indices.decode_u32(i * 4)])
     var file := FileAccess.open(output_dir.path_join("sun.bin"), FileAccess.WRITE)
     var fixture_scene := OS.get_cmdline_user_args().size() == 1
     file.store_32(int(fixture_scene))
@@ -94,10 +105,10 @@ func capture(vertices: PackedByteArray, indices: PackedByteArray, size: Vector2i
     var masks: PackedInt64Array = traced.location_bitmasks
     var ids: PackedInt32Array = traced.triangle_indices
     file.store_32(vertices.size())
-    file.store_32(indices.size())
+    file.store_32(tris.size())
     file.store_buffer(masks.to_byte_array())
     file.store_buffer(ids.to_byte_array())
     file.store_buffer(vertices)
-    file.store_buffer(indices)
+    file.store_buffer(tris)
     file.store_buffer(raw.to_byte_array())
     return traced

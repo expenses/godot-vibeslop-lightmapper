@@ -8,69 +8,117 @@ static func shader_source(filename: String) -> String:
         code = code.replace('#include "shared.glsl"', FileAccess.get_file_as_string(SHADERS + "shared.glsl"))
     return code
 
-var blockers := PackedVector3Array()
-var materials := PackedByteArray()
+# PBR records refer to a single descriptor array of source textures.
+var material_data := PackedByteArray()
+var textures: Array[Dictionary] = []
+var _material_cache := {}
 var direction: Vector3
 var irradiance: Vector3
-var shadows: bool
 var sample_count := 64
-var indirect_energy: float
 var _resources: Array[RID] = []
 
 func configure(sun: DirectionalLight3D) -> void:
     direction = sun.global_basis.z.normalized()
     var color := sun.light_color.srgb_to_linear() * sun.light_energy
     irradiance = Vector3(color.r, color.g, color.b)
-    shadows = sun.shadow_enabled
-    indirect_energy = sun.light_indirect_energy
-    blockers.clear()
-    materials.clear()
+    material_data.clear()
+    textures.clear()
+    _material_cache.clear()
 
-func bake_materials(tiles: Array, size: Vector2i) -> bool:
-    # Let Godot evaluate base-color textures, ORM channels and material overrides.
-    var base := Image.create_empty(size.x, size.y, false, Image.FORMAT_RGBA8)
-    var orm := Image.create_empty(size.x, size.y, false, Image.FORMAT_RGBA8)
-    var cache := {}
-    for tile in tiles:
-        var mesh: ArrayMesh = tile.mesh
-        var rect: Rect2i = tile.rect
-        var overrides: Array[RID] = []
-        for i in mesh.get_surface_count():
-            var material: Material = null
-            if tile.node is MeshInstance3D:
-                material = tile.node.get_active_material(i)
-            elif tile.node is GeometryInstance3D:
-                material = tile.node.material_override
-            overrides.append(material.get_rid() if material else RID())
-        var key := [mesh, overrides, rect.size]
-        if not cache.has(key):
-            var images := RenderingServer.bake_render_uv2(mesh.get_rid(), overrides, rect.size)
-            if images.is_empty():
-                push_error("Material bake failed for " + tile.path)
-                return false
-            cache[key] = [images[RenderingServer.BAKE_CHANNEL_ALBEDO_ALPHA], images[RenderingServer.BAKE_CHANNEL_ORM]]
-        var src := Rect2i(Vector2i.ZERO, rect.size)
-        base.blit_rect(cache[key][0], src, rect.position)
-        orm.blit_rect(cache[key][1], src, rect.position)
-    materials = base.get_data()
-    materials.append_array(orm.get_data())
-    return true
+func _texture_slot(texture: Texture2D, srgb: bool, mat: BaseMaterial3D, label: String) -> int:
+    if texture == null:
+        return 0
+    # With explicit mip level 0, the two mipmapped modes reduce to nearest/linear.
+    if mat.texture_filter not in [BaseMaterial3D.TEXTURE_FILTER_NEAREST,
+            BaseMaterial3D.TEXTURE_FILTER_LINEAR,
+            BaseMaterial3D.TEXTURE_FILTER_NEAREST_WITH_MIPMAPS,
+            BaseMaterial3D.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS]:
+        push_error("Unsupported texture filtering on " + label)
+        return -1
+    var image := texture.get_image()
+    if image == null or image.is_empty():
+        push_error("Cannot read PBR texture for " + label)
+        return -1
+    if image.is_compressed() and image.decompress() != OK:
+        push_error("Cannot decompress PBR texture for " + label)
+        return -1
+    image.convert(Image.FORMAT_RGBA8)
+    image.clear_mipmaps()
+    var key := [texture, srgb, mat.texture_repeat, mat.texture_filter]
+    for i in textures.size():
+        if textures[i].key == key:
+            return i + 1
+    textures.append({"key": key, "image": image, "srgb": srgb,
+        "repeat": mat.texture_repeat, "linear": mat.texture_filter % 2 == 1})
+    return textures.size()
+
+func add_material(material: Material, label: String) -> int:
+    if material != null and not material is BaseMaterial3D:
+        push_error("Unsupported material on " + label + ": " + material.get_class())
+        return -1
+    var mat := material as BaseMaterial3D
+    if mat and (mat.transparency != BaseMaterial3D.TRANSPARENCY_DISABLED or
+            mat.shading_mode != BaseMaterial3D.SHADING_MODE_PER_PIXEL or
+            mat.blend_mode != BaseMaterial3D.BLEND_MODE_MIX or
+            mat.uv1_triplanar or mat.uv2_triplanar or mat.vertex_color_use_as_albedo or
+            mat.albedo_texture_force_srgb or not is_equal_approx(mat.metallic_specular, 0.5)):
+        push_error("Unsupported glTF PBR material setting on " + label)
+        return -1
+    if mat:
+        for feature in BaseMaterial3D.FEATURE_MAX:
+            if feature != BaseMaterial3D.FEATURE_NORMAL_MAPPING and mat.get_feature(feature):
+                push_error("Unsupported glTF PBR feature %d on %s" % [feature, label])
+                return -1
+    if mat and mat.normal_enabled and mat.normal_texture == null:
+        push_error("Missing normal texture on " + label)
+        return -1
+    var base := mat.albedo_color.srgb_to_linear() if mat else Color.WHITE
+    var albedo := _texture_slot(mat.albedo_texture, true, mat, label) if mat else 0
+    var metal_tex: Texture2D = mat.orm_texture if mat is ORMMaterial3D else mat.metallic_texture if mat else null
+    var rough_tex: Texture2D = mat.orm_texture if mat is ORMMaterial3D else mat.roughness_texture if mat else null
+    var metal := _texture_slot(metal_tex, false, mat, label) if mat else 0
+    var rough := _texture_slot(rough_tex, false, mat, label) if mat else 0
+    var normal := _texture_slot(mat.normal_texture, false, mat, label) if mat and mat.normal_enabled else 0
+    if min(albedo, metal, rough, normal) < 0:
+        return -1
+    var metal_channel := BaseMaterial3D.TEXTURE_CHANNEL_BLUE if mat is ORMMaterial3D else mat.metallic_texture_channel if mat else 0
+    var rough_channel := BaseMaterial3D.TEXTURE_CHANNEL_GREEN if mat is ORMMaterial3D else mat.roughness_texture_channel if mat else 0
+    if metal_channel > 3 or rough_channel > 3:
+        push_error("Unsupported PBR texture channel on " + label)
+        return -1
+    var scale := mat.uv1_scale if mat else Vector3.ONE
+    var offset := mat.uv1_offset if mat else Vector3.ZERO
+    var key := [mat, albedo, metal, rough, normal]
+    if _material_cache.has(key):
+        return _material_cache[key]
+    var id := material_data.size() / 80
+    var data := PackedFloat32Array([base.r, base.g, base.b, base.a,
+        mat.metallic if mat else 0.0, mat.roughness if mat else 1.0, mat.normal_scale if mat else 1.0, 0,
+        0, 0, 0, 0, scale.x, scale.y, offset.x, offset.y,
+        0, 0, 0, 0]).to_byte_array()
+    data.encode_u32(32, albedo)
+    data.encode_u32(36, metal)
+    data.encode_u32(40, rough)
+    data.encode_u32(44, normal)
+    data.encode_u32(64, metal_channel)
+    data.encode_u32(68, rough_channel)
+    material_data.append_array(data)
+    _material_cache[key] = id
+    return id
 
 func _keep(rid: RID) -> RID:
     if rid.is_valid():
         _resources.append(rid)
     return rid
 
-func shade(sample_vertices: PackedByteArray, sample_faces: PackedByteArray, size: Vector2i, faces: PackedVector3Array, hits: PackedVector3Array) -> Dictionary:
+func shade(sample_vertices: PackedByteArray, sample_tris: PackedByteArray, size: Vector2i, positions: PackedVector3Array, indices: PackedByteArray) -> Dictionary:
     var rd := RenderingServer.create_local_rendering_device()
     if not rd or not rd.has_feature(RenderingDevice.SUPPORTS_RAYTRACING_PIPELINE):
         push_error("Sun baking requires a RenderingDevice with ray tracing pipelines.")
         if rd:
             rd.free()
         return {}
-    var vertices := faces.duplicate()
-    vertices.append_array(blockers)
-    var result := _trace(rd, sample_vertices, sample_faces, size, vertices, hits)
+    var result := _trace(rd, sample_vertices, sample_tris, size, positions, indices)
     _resources.reverse()
     for rid in _resources:
         rd.free_rid(rid)
@@ -78,9 +126,9 @@ func shade(sample_vertices: PackedByteArray, sample_faces: PackedByteArray, size
     rd.free()
     return result
 
-func _trace(rd: RenderingDevice, sample_vertices: PackedByteArray, sample_faces: PackedByteArray, size: Vector2i, faces: PackedVector3Array, hits: PackedVector3Array) -> Dictionary:
+func _trace(rd: RenderingDevice, sample_vertices: PackedByteArray, sample_tris: PackedByteArray, size: Vector2i, positions: PackedVector3Array, indices: PackedByteArray) -> Dictionary:
     var source := RDShaderSource.new()
-    source.source_raygen = shader_source("sun.rgen")
+    source.source_raygen = shader_source("sun.rgen").replace("TEXTURE_COUNT", str(maxi(1, textures.size())))
     source.source_closest_hit = FileAccess.get_file_as_string(SHADERS + "sun.rchit")
     source.source_miss = FileAccess.get_file_as_string(SHADERS + "sun.rmiss")
     var spirv := rd.shader_compile_spirv_from_source(source)
@@ -103,11 +151,12 @@ func _trace(rd: RenderingDevice, sample_vertices: PackedByteArray, sample_faces:
     geometry.flags = RenderingDevice.ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT
     geometry.vertex_stride = 12
     geometry.vertex_format = RenderingDevice.DATA_FORMAT_R32G32B32_SFLOAT
-    # An empty shadow-caster set still needs a bound acceleration structure.
-    var vertices := faces if not faces.is_empty() else PackedVector3Array([Vector3.ZERO, Vector3.ZERO, Vector3.ZERO])
-    geometry.vertex_count = vertices.size()
-    geometry.vertex_buffer = _keep(rd.vertex_buffer_create(vertices.size() * 12, vertices.to_byte_array(),
-        RenderingDevice.BUFFER_CREATION_DEVICE_ADDRESS_BIT | RenderingDevice.BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT))
+    geometry.vertex_count = positions.size()
+    geometry.vertex_buffer = _keep(rd.vertex_buffer_create(positions.size() * 12, positions.to_byte_array(),
+        RenderingDevice.BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT))
+    geometry.index_count = indices.size() / 4
+    geometry.index_buffer = _keep(rd.index_buffer_create(indices.size() / 4, RenderingDevice.INDEX_BUFFER_FORMAT_UINT32,
+        indices, false, RenderingDevice.BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT))
     var instance := RDAccelerationStructureInstance.new()
     instance.blas = _keep(rd.blas_create([geometry], 0))
     instance.hit_sbt_range = rd.hit_sbt_range_alloc(sbt, 1)
@@ -118,30 +167,54 @@ func _trace(rd: RenderingDevice, sample_vertices: PackedByteArray, sample_faces:
     var pixel_count := size.x * size.y
     var inputs := _keep(rd.storage_buffer_create(pixel_count * 8))
     var output := _keep(rd.storage_buffer_create(pixel_count * 12))
-    var triangles := _keep(rd.storage_buffer_create(maxi(4, hits.size() * 12), hits.to_byte_array()))
-    var surface := _keep(rd.storage_buffer_create(maxi(4, materials.size()), materials))
+    var surface := _keep(rd.storage_buffer_create(maxi(80, material_data.size()), material_data))
     var locations := _keep(rd.storage_buffer_create(pixel_count * 64 * 4))
-    var vertex_buffer := _keep(rd.storage_buffer_create(maxi(32, sample_vertices.size()), sample_vertices))
-    var face_buffer := _keep(rd.storage_buffer_create(maxi(16, sample_faces.size()), sample_faces))
+    var vertex_buffer := _keep(rd.storage_buffer_create(maxi(64, sample_vertices.size()), sample_vertices))
+    var tri_buffer := _keep(rd.storage_buffer_create(maxi(16, sample_tris.size()), sample_tris))
     rd.buffer_clear(inputs, 0, pixel_count * 8)
     rd.buffer_clear(locations, 0, pixel_count * 64 * 4)
-    if not _coverage(rd, vertex_buffer, face_buffer, inputs, locations, size, sample_faces.size() / 16):
+    if not _coverage(rd, vertex_buffer, tri_buffer, inputs, locations, size, sample_tris.size() / 16):
         return {}
     var bindings: Array[RDUniform] = []
-    for rid: RID in [tlas, inputs, output, triangles, surface, locations, vertex_buffer, face_buffer]:
+    for rid: RID in [tlas, inputs, output, surface, locations, vertex_buffer, tri_buffer]:
         var u := RDUniform.new()
         u.binding = bindings.size()
         u.uniform_type = RenderingDevice.UNIFORM_TYPE_ACCELERATION_STRUCTURE if rid == tlas else RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER
         u.add_id(rid)
         bindings.append(u)
+    var image_uniform := RDUniform.new()
+    image_uniform.binding = bindings.size()
+    image_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
+    var entries := textures.duplicate()
+    if entries.is_empty():
+        entries.append({"image": Image.create(1, 1, false, Image.FORMAT_RGBA8), "srgb": false,
+            "repeat": true, "linear": true})
+    for entry: Dictionary in entries:
+        var image: Image = entry.image
+        var format := RDTextureFormat.new()
+        format.texture_type = RenderingDevice.TEXTURE_TYPE_2D
+        format.width = image.get_width()
+        format.height = image.get_height()
+        format.format = RenderingDevice.DATA_FORMAT_R8G8B8A8_SRGB if entry.srgb else RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM
+        format.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
+        var texture := _keep(rd.texture_create(format, RDTextureView.new(), [image.get_data()]))
+        var state := RDSamplerState.new()
+        state.mag_filter = RenderingDevice.SAMPLER_FILTER_LINEAR if entry.linear else RenderingDevice.SAMPLER_FILTER_NEAREST
+        state.min_filter = state.mag_filter
+        state.repeat_u = RenderingDevice.SAMPLER_REPEAT_MODE_REPEAT if entry.repeat else RenderingDevice.SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE
+        state.repeat_v = state.repeat_u
+        var sampler := _keep(rd.sampler_create(state))
+        image_uniform.add_id(sampler)
+        image_uniform.add_id(texture)
+    bindings.append(image_uniform)
     var uniforms := _keep(rd.uniform_set_create(bindings, shader, 0))
     if not uniforms.is_valid():
         return {}
+    # std430: Sun.direction at 0, Sun.irradiance at 16; counts at 32 and 36.
     var params := PackedFloat32Array([direction.x, direction.y, direction.z, 0,
-        irradiance.x, irradiance.y, irradiance.z, 0, 0, indirect_energy]).to_byte_array()
-    params.encode_u32(12, sample_count)
-    params.encode_u32(28, int(shadows))
-    params.encode_u32(32, hits.size() / 3)
+        irradiance.x, irradiance.y, irradiance.z, 0, 0, 0]).to_byte_array()
+    params.encode_u32(32, sample_count)
+    params.encode_u32(36, indices.size() / 12)
     var list := rd.raytracing_list_begin()
     rd.raytracing_list_bind_raytracing_pipeline(list, pipeline)
     rd.raytracing_list_bind_uniform_set(list, uniforms, 0)
@@ -154,7 +227,7 @@ func _trace(rd: RenderingDevice, sample_vertices: PackedByteArray, sample_faces:
         "location_bitmasks": rd.buffer_get_data(inputs).to_int64_array(),
         "triangle_indices": rd.buffer_get_data(locations).to_int32_array()}
 
-func _coverage(rd: RenderingDevice, geometry: RID, faces: RID, masks: RID, indices: RID, size: Vector2i, count: int) -> bool:
+func _coverage(rd: RenderingDevice, geometry: RID, tris: RID, masks: RID, indices: RID, size: Vector2i, count: int) -> bool:
     var source := RDShaderSource.new()
     source.source_compute = shader_source("coverage.comp")
     var spirv := rd.shader_compile_spirv_from_source(source)
@@ -166,7 +239,7 @@ func _coverage(rd: RenderingDevice, geometry: RID, faces: RID, masks: RID, indic
     if not pipeline.is_valid():
         return false
     var bindings: Array[RDUniform] = []
-    for buffer: RID in [geometry, faces, masks, indices]:
+    for buffer: RID in [geometry, tris, masks, indices]:
         var u := RDUniform.new()
         u.binding = bindings.size()
         u.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER

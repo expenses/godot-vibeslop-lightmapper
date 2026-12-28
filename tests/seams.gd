@@ -21,14 +21,14 @@ func fixture(hard: bool) -> ArrayMesh:
     mesh.lightmap_size_hint = Vector2i(64, 64)
     return mesh
 
-func shade(vertices: PackedByteArray, indices: PackedByteArray, size: Vector2i, faces: PackedVector3Array, hits: PackedVector3Array) -> Dictionary:
+func shade(vertices: PackedByteArray, indices: PackedByteArray, size: Vector2i, faces: PackedVector3Array, hits: PackedByteArray) -> Dictionary:
     return tracer.shade(vertices, indices, size, faces, hits)
 
 func bake(hard: bool) -> Dictionary:
-    var tile := {"mesh": fixture(hard), "rect": Rect2i(0, 0, 64, 64), "world": Transform3D.IDENTITY}
+    var tile := {"mesh": fixture(hard), "rect": Rect2i(0, 0, 64, 64), "world": Transform3D.IDENTITY, "material_ids": PackedInt32Array([0])}
     return SunAtlasBaker.bake([tile], Vector2i(64, 64), shade)
 
-func verify_masks(vertices: PackedByteArray, indices: PackedByteArray, size: Vector2i, faces: PackedVector3Array, hits: PackedVector3Array) -> Dictionary:
+func verify_masks(vertices: PackedByteArray, indices: PackedByteArray, size: Vector2i, faces: PackedVector3Array, hits: PackedByteArray) -> Dictionary:
     var result := tracer.shade(vertices, indices, size, faces, hits)
     var masks: PackedInt64Array = result.location_bitmasks
     for entry in [[Vector2i(32, 32), 16], [Vector2i(33, 32), 32]]:
@@ -49,18 +49,18 @@ func test_coverage() -> void:
     var mesh := ArrayMesh.new()
     mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, data)
     var result := SunAtlasBaker.bake([{"mesh": mesh, "rect": Rect2i(0, 0, 64, 64),
-        "world": Transform3D.IDENTITY}], Vector2i(64, 64), verify_masks)
+        "world": Transform3D.IDENTITY, "material_ids": PackedInt32Array([0])}], Vector2i(64, 64), verify_masks)
     assert(not result.is_empty())
 
 func _initialize() -> void:
     tracer.sample_count = 0
     tracer.direction = Vector3.BACK
     tracer.irradiance = Vector3.ONE
-    tracer.shadows = false
     test_coverage()
     var hard := bake(true)
     var smooth := bake(false)
-    if hard.seams != 0 or smooth.seams != 1 or smooth.rms_before < 0.1 or smooth.rms_after > 0.01:
+    # Interpolated normals remove the artificial flat-face lighting jump.
+    if hard.seams != 0 or smooth.seams != 1 or smooth.rms_after > 0.01:
         print(hard, smooth)
         quit(1)
         return
