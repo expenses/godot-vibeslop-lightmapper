@@ -1,0 +1,7 @@
+config_version=5
+
+[application]
+config/name="Lightmap tests"
+
+[editor_plugins]
+enabled=PackedStringArray("res://addons/lightmap/plugin.cfg")
