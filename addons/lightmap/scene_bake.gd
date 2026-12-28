@@ -16,7 +16,7 @@ func bake(root: Node, capture := Callable()) -> Dictionary:
         lights.append(root)
     lights = lights.filter(func(light): return light.is_visible_in_tree())
     if lights.size() != 1:
-        push_error("Direct sun baking requires exactly one visible DirectionalLight3D.")
+        push_error("Sun baking requires exactly one visible DirectionalLight3D.")
         return {}
     light = lights[0]
     sun.configure(light)
@@ -49,16 +49,21 @@ func bake(root: Node, capture := Callable()) -> Dictionary:
         push_error("No visible triangle meshes to bake.")
         return {}
     var size := _pack()
+    if size.x > 8192 or size.y > 8192:
+        push_error("Scene exceeds the 8192px atlas limit.")
+        return {}
+    if sun.sample_count > 0 and not sun.bake_materials(tiles, size):
+        return {}
     return SunAtlasBaker.bake(tiles, size, capture if capture.is_valid() else sun.shade)
 
 func _add(node: Node3D, mesh: Mesh, world: Transform3D, path: String) -> bool:
     if world.basis.determinant() == 0.0 or mesh.get_surface_count() == 0:
         return true
     var geometry := node as GeometryInstance3D
-    if sun.shadows and (not geometry or geometry.cast_shadow != GeometryInstance3D.SHADOW_CASTING_SETTING_OFF):
-        sun.faces.append_array(world * mesh.get_faces())
     if geometry and geometry.cast_shadow == GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY:
+        sun.blockers.append_array(world * mesh.get_faces())
         return true
+    var casts := not geometry or geometry.cast_shadow != GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
     var scale_factor := geometry.gi_lightmap_texel_scale if geometry else 1.0
     var key := [mesh, world.basis.get_scale().abs(), scale_factor]
     if not _prepared.has(key):
@@ -67,7 +72,7 @@ func _add(node: Node3D, mesh: Mesh, world: Transform3D, path: String) -> bool:
     if prepared.is_empty():
         push_error("Could not prepare lightmap UV2 for " + path)
         return false
-    tiles.append({"path": path, "node": node, "mesh": prepared.mesh, "world": world,
+    tiles.append({"path": path, "node": node, "mesh": prepared.mesh, "world": world, "casts_shadow": casts,
         "rect": Rect2i(Vector2i.ZERO, prepared.size)})
     return true
 

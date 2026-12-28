@@ -60,6 +60,7 @@ func run() -> void:
     DirAccess.make_dir_recursive_absolute(output_dir)
     var scene: Node = load(args[1]).instantiate() if args.size() > 1 else fixture()
     root.add_child(scene)
+    baker.sample_count = 0 # Direct visibility regression, independent of indirect sampling.
     var result := scene_bake.bake(scene, capture)
     if args.size() == 1 and scene_bake.tiles.size() != 5:
         quit(1)
@@ -70,8 +71,9 @@ func run() -> void:
     print(result)
     quit()
 
-func capture(samples: PackedVector3Array, size: Vector2i) -> PackedVector3Array:
-    var raw := baker.shade(samples, size)
+func capture(samples: PackedVector3Array, size: Vector2i, faces: PackedVector3Array, hits: PackedVector3Array) -> PackedVector3Array:
+    var raw := baker.shade(samples, size, faces, hits)
+    faces.append_array(baker.blockers)
     var file := FileAccess.open(output_dir.path_join("sun.bin"), FileAccess.WRITE)
     var fixture_scene := OS.get_cmdline_user_args().size() == 1
     file.store_32(int(fixture_scene))
@@ -80,12 +82,12 @@ func capture(samples: PackedVector3Array, size: Vector2i) -> PackedVector3Array:
             var rect: Rect2i = scene_bake.tiles[i].rect
             file.store_32(rect.position.x)
             file.store_32(rect.position.y)
-    file.store_32(baker.faces.size())
+    file.store_32(faces.size())
     file.store_32(size.x)
     file.store_32(size.y)
     file.store_buffer(PackedFloat32Array([baker.direction.x, baker.direction.y, baker.direction.z,
-        baker.irradiance.x, baker.irradiance.y, baker.irradiance.z, baker.bias]).to_byte_array())
-    file.store_buffer(baker.faces.to_byte_array())
+        baker.irradiance.x, baker.irradiance.y, baker.irradiance.z]).to_byte_array())
+    file.store_buffer(faces.to_byte_array())
     file.store_buffer(samples.to_byte_array())
     file.store_buffer(raw.to_byte_array())
     return raw

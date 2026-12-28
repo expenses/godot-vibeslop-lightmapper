@@ -16,7 +16,8 @@ struct Vertex {
 struct Atlas {
     int w, h;
     Pixels pixels;
-    PackedVector3Array samples;
+    PackedVector3Array samples, faces, hit_data;
+    bool casts_shadow = true;
     Transform3D world;
     Basis normal_matrix;
     std::vector<uint8_t> covered;
@@ -42,6 +43,15 @@ struct Atlas {
     bool triangle(Vertex a, Vertex b, Vertex c) {
         // Godot uses clockwise front faces. Shading normals only classify seams.
         Vector3 normal = (c.position - a.position).cross(b.position - a.position).normalized();
+        // Keep BLAS primitive order and the matching UVs together, before
+        // rasterization can swap winding or discard a degenerate UV triangle.
+        if (casts_shadow && !normal.is_zero_approx()) {
+            for (const Vertex *v : {&a, &b, &c})
+                faces.push_back(world.xform(v->position));
+            hit_data.push_back(normal_matrix.xform(normal).normalized());
+            hit_data.push_back(Vector3(a.uv.x, a.uv.y, b.uv.x));
+            hit_data.push_back(Vector3(b.uv.y, c.uv.x, c.uv.y));
+        }
         float area = (b.uv - a.uv).cross(c.uv - a.uv);
         if (area == 0 || normal.is_zero_approx())
             return false;
@@ -148,10 +158,11 @@ class SunAtlasBaker : public RefCounted {
         atlas.samples.fill(Vector3());
         for (int i = 0; i < tiles.size(); ++i) {
             Dictionary tile = tiles[i];
+            atlas.casts_shadow = tile.get("casts_shadow", true);
             ERR_FAIL_COND_V_MSG(!rasterize(atlas, tile["mesh"], tile["rect"], tile["world"]), Dictionary(),
                                 "Failed to rasterize mesh " + String(tile["path"]));
         }
-        PackedVector3Array lighting = shade.call(atlas.samples, size);
+        PackedVector3Array lighting = shade.call(atlas.samples, size, atlas.faces, atlas.hit_data);
         ERR_FAIL_COND_V_MSG(lighting.size() != size.x * size.y, Dictionary(), "Direct lighting failed.");
         std::copy_n(lighting.ptr(), lighting.size(), atlas.pixels.begin());
         atlas.dilate();

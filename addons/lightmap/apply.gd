@@ -33,7 +33,7 @@ static func make_data(image: Image, tiles: Array, gi: LightmapGI, gi_world: Tran
         corners.append(bounds.get_endpoint(i))
     var sh := PackedColorArray()
     sh.resize(9 * corners.size())
-    # No indirect lighting or probe interpolation in this direct-only bake.
+    # These points establish bounds only, not interpolated lighting for dynamic objects.
     data.set("probe_data", {"bounds": bounds, "points": corners, "sh": sh,
         "tetrahedra": PackedInt32Array(), "bsp": PackedInt32Array(),
         "interior": false, "baked_exposure": 1.0})
@@ -44,11 +44,11 @@ static func apply(root: Node, baker, image: Image, undo: EditorUndoRedoManager) 
     if root is LightmapGI:
         nodes.append(root)
     if nodes.size() > 1:
-        push_error("Cannot choose between multiple LightmapGI nodes. Atlas exported only.")
+        push_error("Cannot choose between multiple LightmapGI nodes.")
         return
     for tile in baker.tiles:
         if not tile.node is MeshInstance3D:
-            push_error("Native application needs individual MeshInstance3D nodes. Atlas exported only: " + tile.path)
+            push_error("Native application needs individual MeshInstance3D nodes: " + tile.path)
             return
     var create := nodes.is_empty()
     var gi: LightmapGI = LightmapGI.new() if create else nodes[0]
@@ -68,7 +68,7 @@ static func apply(root: Node, baker, image: Image, undo: EditorUndoRedoManager) 
         push_error("Cannot save " + path)
         return
     data.take_over_path(path)
-    undo.create_action("Apply baked direct sun", UndoRedo.MERGE_DISABLE, root)
+    undo.create_action("Apply baked sun lightmap", UndoRedo.MERGE_DISABLE, root)
     if create:
         undo.add_do_method(root, "add_child", gi, true)
         undo.add_do_property(gi, "owner", root)

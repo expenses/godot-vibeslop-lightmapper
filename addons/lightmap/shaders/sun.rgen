@@ -1,0 +1,116 @@
+#version 460
+#extension GL_EXT_ray_tracing : require
+
+layout(location = 0) rayPayloadEXT vec4 hit;
+layout(set = 0, binding = 0) uniform accelerationStructureEXT scene;
+layout(set = 0, binding = 1, std430) readonly buffer Samples { float input_data[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer Lighting { float output_data[]; };
+layout(set = 0, binding = 3, std430) readonly buffer Triangles { float triangles[]; };
+layout(set = 0, binding = 4, std430) readonly buffer Materials { uint materials[]; };
+layout(push_constant, std430) uniform Params {
+    vec3 sun;
+    uint sample_count;
+    vec3 irradiance;
+    uint shadows;
+    uint triangle_count;
+    float indirect_energy;
+} params;
+
+const float PI = 3.14159265359;
+
+// Wächter & Binder, Ray Tracing Gems ch. 6. Move by representable steps
+// outside the surface, with a small absolute fallback near the origin.
+vec3 offset_ray(vec3 p, vec3 n) {
+    ivec3 delta = ivec3(256.0 * n);
+    vec3 moved = intBitsToFloat(floatBitsToInt(p) + mix(delta, -delta, lessThan(p, vec3(0))));
+    return mix(moved, p + n / 65536.0, lessThan(abs(p), vec3(1.0 / 32.0)));
+}
+
+// At a shared edge the normal offset can leave us exactly on the adjacent
+// face. Ignore intersections below one position ULP along the ray.
+float ray_min(vec3 origin) {
+    vec3 a = abs(origin);
+    return max(a.x, max(a.y, a.z)) * exp2(-23.0);
+}
+
+float sunlight(vec3 origin, vec3 n) {
+    float cosine = max(0.0, dot(n, params.sun));
+    if (cosine > 0.0 && params.shadows != 0u) {
+        hit.w = 0.0;
+        traceRayEXT(scene, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT |
+            gl_RayFlagsSkipClosestHitShaderEXT, 255, 0, 0, 0, origin, ray_min(origin), params.sun, 1e30, 0);
+        if (hit.w >= 0.0) return 0.0;
+    }
+    return cosine;
+}
+
+// glTF metallic-roughness: diffuse + GGX, height-correlated Smith and
+// Schlick Fresnel. Return pi * BRDF to account for cosine-weighted sampling.
+vec3 reflection(vec3 base, float metal, float roughness, vec3 n, vec3 v, float nl) {
+    vec3 h = normalize(params.sun + v);
+    float nv = clamp(dot(n, v), 0.0, 1.0);
+    float nh = clamp(dot(n, h), 0.0, 1.0);
+    float vh = clamp(dot(v, h), 0.0, 1.0);
+    float alpha = max(roughness * roughness, 0.002);
+    float a2 = alpha * alpha;
+    float d = (1.0 - nh * nh) + nh * nh * a2;
+    float pi_d = a2 / (d * d);
+    float g = 0.5 / (nl * sqrt(a2 + (1.0 - a2) * nv * nv) +
+                     nv * sqrt(a2 + (1.0 - a2) * nl * nl));
+    vec3 f0 = mix(vec3(0.04), base, metal);
+    vec3 f = f0 + (1.0 - f0) * pow(1.0 - vh, 5.0);
+    return (1.0 - f) * (1.0 - metal) * base + f * pi_d * g;
+}
+
+vec3 bounce(vec3 origin, vec3 ray) {
+    traceRayEXT(scene, gl_RayFlagsOpaqueEXT, 255, 0, 0, 0, origin, ray_min(origin), ray, 1e30, 0);
+    // Shadow-only geometry follows the shaded primitives in the BLAS.
+    if (hit.w < 0.0 || hit.w >= float(params.triangle_count)) return vec3(0);
+    uint i = uint(hit.w) * 9u;
+    vec3 n = vec3(triangles[i], triangles[i+1], triangles[i+2]);
+    if (dot(n, ray) >= 0.0) return vec3(0);
+    vec2 a = vec2(triangles[i+3], triangles[i+4]);
+    vec2 b = vec2(triangles[i+5], triangles[i+6]);
+    vec2 c = vec2(triangles[i+7], triangles[i+8]);
+    vec2 uv = a + hit.x * (b - a) + hit.y * (c - a);
+    vec3 p = origin + hit.z * ray;
+    float nl = sunlight(offset_ray(p, n), n);
+    if (nl <= 0.0) return vec3(0);
+    uvec2 size = gl_LaunchSizeEXT.xy;
+    uvec2 pixel = uvec2(clamp(floor(uv + 0.5), vec2(0), vec2(size - 1u)));
+    uint id = pixel.y * size.x + pixel.x;
+    vec3 base = unpackUnorm4x8(materials[id]).rgb;
+    vec3 orm = unpackUnorm4x8(materials[id + size.x * size.y]).rgb;
+    return nl * reflection(base, orm.b, orm.g, n, -ray, nl);
+}
+
+vec3 indirect(vec3 origin, vec3 n, uint index) {
+    vec3 t = normalize(cross(abs(n.z) < 0.99 ? vec3(0,0,1) : vec3(1,0,0), n));
+    vec3 b = cross(n, t);
+    // Rotate a Hammersley sequence per texel to avoid coherent banding.
+    float rotation = float(bitfieldReverse(index * 2654435761u)) * exp2(-32.0);
+    vec3 sum = vec3(0);
+    for (uint s = 0; s < params.sample_count; ++s) {
+        float r2 = (float(s) + 0.5) / float(params.sample_count);
+        float phi = 2.0 * PI * (rotation + float(bitfieldReverse(s)) * exp2(-32.0));
+        vec3 ray = sqrt(r2) * (cos(phi) * t + sin(phi) * b) + sqrt(1.0 - r2) * n;
+        sum += bounce(origin, ray);
+    }
+    return sum / float(params.sample_count);
+}
+
+void main() {
+    uint i = gl_LaunchIDEXT.y * gl_LaunchSizeEXT.x + gl_LaunchIDEXT.x;
+    uint j = 6u * i;
+    vec3 n = vec3(input_data[j+3], input_data[j+4], input_data[j+5]);
+    vec3 lighting = vec3(0);
+    if (dot(n,n) > 0.5) {
+        vec3 position = vec3(input_data[j], input_data[j+1], input_data[j+2]);
+        vec3 origin = offset_ray(position, n);
+        lighting = vec3(sunlight(origin, n));
+        if (params.sample_count > 0u && params.indirect_energy > 0.0)
+            lighting += params.indirect_energy * indirect(origin, n, i);
+    }
+    // Receiver albedo is applied by Godot at display time, not baked here.
+    for (uint k = 0; k < 3; ++k) output_data[3*i+k] = params.irradiance[k] * lighting[k];
+}

@@ -19,7 +19,7 @@ func fixture(hard: bool) -> ArrayMesh:
     mesh.lightmap_size_hint = Vector2i(64, 64)
     return mesh
 
-func shade(samples: PackedVector3Array, size: Vector2i) -> PackedVector3Array:
+func shade(samples: PackedVector3Array, size: Vector2i, _faces: PackedVector3Array, _hits: PackedVector3Array) -> PackedVector3Array:
     var lighting := PackedVector3Array()
     for i in size.x * size.y:
         lighting.append(Vector3.ONE * maxf(0, samples[2*i+1].z))

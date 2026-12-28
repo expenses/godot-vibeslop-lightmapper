@@ -20,7 +20,6 @@ def compare(folder):
         count, w, h = map(int, np.fromfile(f, "<u4", 3))
         direction = np.fromfile(f, "<f4", 3)
         energy = np.fromfile(f, "<f4", 3)
-        bias = np.fromfile(f, "<f4", 1)[0]
         positions = np.fromfile(f, "<f4", count * 3).reshape(-1, 3)
         receivers = np.fromfile(f, "<f4", w*h*6).reshape(-1, 6)
         actual = np.fromfile(f, "<f4").reshape(w*h, 3)
@@ -49,15 +48,27 @@ def compare(folder):
         "irradiance": {"type": "rgb", "value": energy.tolist()},
     }})
     # A delta sun has the same sample everywhere. Trace visibility separately
-    # to use exactly the same world-space origin bias as the GPU.
+    # to match the GPU's scale-dependent origin offset.
     ds, weight = scene.emitters()[0].sample_direction(mi.Interaction3f(), mi.Point2f(0))
     normals = receivers[:, 3:]
     facing = normals @ np.array(ds.d)
     expected = np.zeros_like(actual)
     shadowed = 0
+    p = receivers[:, :3]
+    delta = (256 * normals).astype(np.int32)
+    stepped = (p.view(np.int32) + np.where(p < 0, -delta, delta)).view(np.float32)
+    origins = np.where(np.abs(p) < 1 / 32, p + normals / 65536, stepped)
+    # Mitsuba has no minimum t. Advance only if the closest intersection
+    # falls inside the GPU's one-ULP exclusion interval.
+    minimum = np.max(np.abs(origins), axis=1) * np.finfo('f').eps
     for i in np.flatnonzero(facing > 0):
-        origin = receivers[i, :3] + bias * normals[i]
-        if scene.ray_test(mi.Ray3f(mi.Point3f(origin), ds.d)):
+        origin = origins[i]
+        ray = mi.Ray3f(mi.Point3f(origin), ds.d)
+        distance = scene.ray_intersect_preliminary(ray).t
+        if distance < minimum[i]:
+            ray.o = mi.Point3f(origin + minimum[i] * np.array(ds.d))
+            distance = scene.ray_intersect_preliminary(ray).t
+        if np.isfinite(distance):
             shadowed += 1
         else:
             expected[i] = np.array(weight) * facing[i]
