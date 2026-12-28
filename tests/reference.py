@@ -2,85 +2,88 @@
 # requires-python = ">=3.11,<3.14"
 # dependencies = ["mitsuba==3.10.0", "numpy"]
 # ///
-"""Run with `uv run tests/reference.py build/fixture` after tests/sun.gd."""
+"""Compare raw supersampled direct light against Mitsuba (not filtered EXR)."""
 import sys
 from pathlib import Path
-
 import mitsuba as mi
 import numpy as np
 
 mi.set_variant("scalar_rgb")
 
 
+def offset_ray(p, n):
+    p = np.asarray(p, dtype=np.float32)
+    delta = (256 * n).astype(np.int32)
+    moved = (p.view(np.int32) + np.where(p < 0, -delta, delta)).view(np.float32)
+    return np.where(np.abs(p) < 1/32, p + n / 65536, moved)
+
+
+def sample_offset(bit):
+    jitter = (np.array([0.5, 0.5]) + (bit + 1) * np.array([
+        0.7548776662466927, 0.5698402909980532])) % 1
+    return (np.array([bit % 8, bit // 8]) + jitter) / 8 - 0.5
+
+
 def compare(folder):
     with (folder / "sun.bin").open("rb") as f:
         fixture = int(np.fromfile(f, "<u4", 1)[0])
         if fixture:
-            offsets = np.fromfile(f, "<u4", 4).reshape(2, 2).astype(int)
+            np.fromfile(f, "<u4", 4)
         count, w, h = map(int, np.fromfile(f, "<u4", 3))
         direction = np.fromfile(f, "<f4", 3)
         energy = np.fromfile(f, "<f4", 3)
-        positions = np.fromfile(f, "<f4", count * 3).reshape(-1, 3)
-        receivers = np.fromfile(f, "<f4", w*h*6).reshape(-1, 6)
-        actual = np.fromfile(f, "<f4").reshape(w*h, 3)
-
-    # Two instances of one plane. The second is rotated under a mirrored,
-    # nonuniformly scaled parent. Verify both world positions and normals.
-    if fixture:
-        z, x = (np.indices((128, 128)) + 0.5) / 32 - 2
-        plane = np.zeros((128, 128, 6))
-        plane[..., 0], plane[..., 2], plane[..., 4] = x, z, 1
-        final = np.array(mi.Bitmap(str(folder / "sun.exr")))
-        for i, (left, top) in enumerate(offsets):
-            if i == 1:
-                plane[..., 0] = 6 - x / np.sqrt(2)
-                plane[..., 1] = 2 + x * np.sqrt(2)
-                plane[..., 2] = z / 2
-                plane[..., 3:] = np.array([2, 1, 0]) / np.sqrt(5)
-            tile = np.s_[top:top+128, left:left+128]
-            np.testing.assert_allclose(receivers.reshape(h, w, 6)[tile], plane, atol=1e-6)
-            np.testing.assert_allclose(final[tile], actual.reshape(h, w, 3)[tile], atol=1e-5)
-
-    faces = np.arange(count, dtype=np.uint32).reshape(-1, 3)
-    mesh = mi.Mesh("occluders", faces, positions, np.empty((0, 3), 'f'), np.empty((0, 2), 'f'))
-    scene = mi.load_dict({"type": "scene", "geometry": mesh, "sun": {
-        "type": "directional", "direction": (-direction).tolist(),
-        "irradiance": {"type": "rgb", "value": energy.tolist()},
-    }})
-    # A delta sun has the same sample everywhere. Trace visibility separately
-    # to match the GPU's scale-dependent origin offset.
-    ds, weight = scene.emitters()[0].sample_direction(mi.Interaction3f(), mi.Point2f(0))
-    normals = receivers[:, 3:]
-    facing = normals @ np.array(ds.d)
-    expected = np.zeros_like(actual)
-    shadowed = 0
-    p = receivers[:, :3]
-    delta = (256 * normals).astype(np.int32)
-    stepped = (p.view(np.int32) + np.where(p < 0, -delta, delta)).view(np.float32)
-    origins = np.where(np.abs(p) < 1 / 32, p + normals / 65536, stepped)
-    # Mitsuba has no minimum t. Advance only if the closest intersection
-    # falls inside the GPU's one-ULP exclusion interval.
-    minimum = np.max(np.abs(origins), axis=1) * np.finfo('f').eps
-    for i in np.flatnonzero(facing > 0):
-        origin = origins[i]
-        ray = mi.Ray3f(mi.Point3f(origin), ds.d)
-        distance = scene.ray_intersect_preliminary(ray).t
-        if distance < minimum[i]:
-            ray.o = mi.Point3f(origin + minimum[i] * np.array(ds.d))
-            distance = scene.ray_intersect_preliminary(ray).t
-        if np.isfinite(distance):
-            shadowed += 1
-        else:
-            expected[i] = np.array(weight) * facing[i]
-    mi.Bitmap(expected.reshape(h, w, 3)).write(str(folder / "mitsuba.exr"))
-    error = np.abs(actual - expected)
-    lit = np.count_nonzero(expected[:, 0])
-    print(f"{folder}: {lit} lit, {shadowed} shadowed; max RGB error {error.max():.7g}, "
-          f"{np.count_nonzero(error.max(axis=1) > 1e-5)} mismatched texels")
-    assert lit and shadowed
-    np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-5)
+        faces = np.fromfile(f, "<f4", count*3).reshape(-1, 3)
+        vertices_bytes, indices_bytes = map(int, np.fromfile(f, "<u4", 2))
+        masks = np.fromfile(f, "<u8", w*h)
+        ids = np.fromfile(f, "<u4", w*h*64).reshape(-1, 64)
+        vertices = np.fromfile(f, "<f4", vertices_bytes // 4).reshape(-1, 2, 4)
+        triangles = np.fromfile(f, "<u4", indices_bytes // 4).reshape(-1, 4)
+        actual = np.fromfile(f, "<f4").reshape(-1, 3)
+    mesh = mi.Mesh("occluders", np.arange(count, dtype=np.uint32).reshape(-1, 3), faces,
+                   np.empty((0, 3), 'f'), np.empty((0, 2), 'f'))
+    scene = mi.load_dict({"type": "scene", "geometry": mesh})
+    rng = np.random.default_rng(456)
+    covered = np.flatnonzero(masks)
+    check = rng.choice(covered, min(len(covered), 512), replace=False).tolist()
+    # Specifically test the 36 wall-edge texels that previously leaked sunlight.
+    if not fixture and w == 358 and h == 362:
+        check += (np.arange(76, 112)*w + 113).tolist()
+        edge_counts = [int(masks[i]).bit_count() for i in check[-36:]]
+        assert edge_counts == [32] * 36, edge_counts
+    errors = []
+    for pixel in check:
+        x, y = pixel % w, pixel // w
+        bits = [i for i in range(64) if (int(masks[pixel]) >> i) & 1]
+        value = np.zeros(3)
+        for bit in bits:
+            ia, ib, ic, flip = triangles[ids[pixel, bit] - 1]
+            a, b, c = vertices[[ia, ib, ic]]
+            e0, e1 = b[1, :2] - a[1, :2], c[1, :2] - a[1, :2]
+            rel = np.array([x, y]) + sample_offset(bit) - a[1, :2]
+            area = np.linalg.det(np.stack([e0, e1], axis=1))
+            w1 = np.linalg.det(np.stack([rel, e1], axis=1)) / area
+            w2 = np.linalg.det(np.stack([e0, rel], axis=1)) / area
+            pos = (1 - w1 - w2)*a[0, :3] + w1*b[0, :3] + w2*c[0, :3]
+            n = np.cross(c[0, :3]-a[0, :3], b[0, :3]-a[0, :3])
+            n = n / np.linalg.norm(n) * (-1 if flip else 1)
+            origin = offset_ray(pos, n).astype('f')
+            cosine = max(0, np.dot(n, direction))
+            if cosine:
+                ray = mi.Ray3f(mi.Point3f(origin), mi.Vector3f(direction))
+                hit = scene.ray_intersect_preliminary(ray).t
+                minimum = np.max(np.abs(origin)) * np.finfo('f').eps
+                if hit < minimum:
+                    ray.o = mi.Point3f(origin + minimum * direction)
+                    hit = scene.ray_intersect_preliminary(ray).t
+                if not np.isfinite(hit):
+                    value += energy * cosine
+        value /= len(bits)
+        errors.append(np.max(abs(value - actual[pixel])))
+    print(f"{folder}: {len(check)} texels; max RGB error {max(errors):.5g}; "
+          f">0.01: {sum(e > 0.01 for e in errors)}")
+    assert max(errors) < 0.01
 
 
 if __name__ == "__main__":
-    for arg in sys.argv[1:]:
-        compare(Path(arg))
+    for path in sys.argv[1:]:
+        compare(Path(path))

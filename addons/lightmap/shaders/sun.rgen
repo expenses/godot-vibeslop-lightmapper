@@ -1,12 +1,18 @@
 #version 460
 #extension GL_EXT_ray_tracing : require
+#include "shared.glsl"
 
 layout(location = 0) rayPayloadEXT vec4 hit;
 layout(set = 0, binding = 0) uniform accelerationStructureEXT scene;
-layout(set = 0, binding = 1, std430) readonly buffer Samples { float input_data[]; };
+// Two 32-bit words avoid requiring shaderInt64.
+layout(set = 0, binding = 1, std430) readonly buffer Masks { uvec2 location_bitmasks[]; };
 layout(set = 0, binding = 2, std430) writeonly buffer Lighting { float output_data[]; };
 layout(set = 0, binding = 3, std430) readonly buffer Triangles { float triangles[]; };
 layout(set = 0, binding = 4, std430) readonly buffer Materials { uint materials[]; };
+layout(set = 0, binding = 5, std430) readonly buffer Indices { uint triangle_indices[]; };
+struct SampleVertex { vec4 position; vec4 uv; };
+layout(set = 0, binding = 6, std430) readonly buffer Vertices { SampleVertex vertices[]; };
+layout(set = 0, binding = 7, std430) readonly buffer Tris { uvec4 tris[]; };
 layout(push_constant, std430) uniform Params {
     vec3 sun;
     uint sample_count;
@@ -84,33 +90,54 @@ vec3 bounce(vec3 origin, vec3 ray) {
     return nl * reflection(base, orm.b, orm.g, n, -ray, nl);
 }
 
-vec3 indirect(vec3 origin, vec3 n, uint index) {
-    vec3 t = normalize(cross(abs(n.z) < 0.99 ? vec3(0,0,1) : vec3(1,0,0), n));
-    vec3 b = cross(n, t);
-    // Rotate a Hammersley sequence per texel to avoid coherent banding.
+vec3 integrate(uint index) {
+    uvec2 bits = location_bitmasks[index];
+    uint count = uint(bitCount(bits.x) + bitCount(bits.y));
+    if (count == 0u) return vec3(0);
+    // Give each valid origin the same weight. Reuse origins on partial texels
+    // to maintain angular sampling density without taking 64 rays per point.
+    uint rounds = params.indirect_energy > 0.0 ? (params.sample_count + count - 1u) / count : 0u;
+    uint total = rounds * count;
     float rotation = float(bitfieldReverse(index * 2654435761u)) * exp2(-32.0);
-    vec3 sum = vec3(0);
-    for (uint s = 0; s < params.sample_count; ++s) {
-        float r2 = (float(s) + 0.5) / float(params.sample_count);
-        float phi = 2.0 * PI * (rotation + float(bitfieldReverse(s)) * exp2(-32.0));
-        vec3 ray = sqrt(r2) * (cos(phi) * t + sin(phi) * b) + sqrt(1.0 - r2) * n;
-        sum += bounce(origin, ray);
+    float radial = float((index ^ (index >> 16)) * 2246822519u) * exp2(-32.0);
+    float direct = 0.0;
+    vec3 indirect = vec3(0);
+    uint rank = 0u;
+    while ((bits.x | bits.y) != 0u) {
+        uint word = bits.x != 0u ? 0u : 1u;
+        uint bit = word * 32u + uint(findLSB(bits[word]));
+        bits[word] &= bits[word] - 1u;
+        uvec4 tri = tris[triangle_indices[index * 64u + bit] - 1u];
+        SampleVertex va = vertices[tri.x], vb = vertices[tri.y], vc = vertices[tri.z];
+        vec2 uv = vec2(gl_LaunchIDEXT.xy) + sample_offset(bit);
+        vec2 e0 = vb.uv.xy - va.uv.xy;
+        vec2 e1 = vc.uv.xy - va.uv.xy;
+        vec2 rel = uv - va.uv.xy;
+        float area = e0.x * e1.y - e0.y * e1.x;
+        float w1 = (rel.x * e1.y - rel.y * e1.x) / area;
+        float w2 = (e0.x * rel.y - e0.y * rel.x) / area;
+        vec3 bary = vec3(1.0 - w1 - w2, w1, w2);
+        vec3 p = bary.x * va.position.xyz + bary.y * vb.position.xyz + bary.z * vc.position.xyz;
+        vec3 n = normalize(cross(vc.position.xyz - va.position.xyz, vb.position.xyz - va.position.xyz)) *
+                 (tri.w != 0u ? -1.0 : 1.0);
+        vec3 origin = offset_ray(p, n);
+        direct += sunlight(origin, n);
+        vec3 t = normalize(cross(abs(n.z) < 0.99 ? vec3(0,0,1) : vec3(1,0,0), n));
+        vec3 b = cross(n, t);
+        for (uint s = rank; s < total; s += count) {
+            float r2 = fract((float(s) + 0.5) / float(total) + radial);
+            float phi = 2.0 * PI * (rotation + float(bitfieldReverse(s)) * exp2(-32.0));
+            vec3 ray = sqrt(r2) * (cos(phi) * t + sin(phi) * b) + sqrt(1.0 - r2) * n;
+            indirect += bounce(origin, ray);
+        }
+        ++rank;
     }
-    return sum / float(params.sample_count);
+    return vec3(direct / float(count)) + params.indirect_energy * indirect / float(max(total, 1u));
 }
 
 void main() {
     uint i = gl_LaunchIDEXT.y * gl_LaunchSizeEXT.x + gl_LaunchIDEXT.x;
-    uint j = 6u * i;
-    vec3 n = vec3(input_data[j+3], input_data[j+4], input_data[j+5]);
-    vec3 lighting = vec3(0);
-    if (dot(n,n) > 0.5) {
-        vec3 position = vec3(input_data[j], input_data[j+1], input_data[j+2]);
-        vec3 origin = offset_ray(position, n);
-        lighting = vec3(sunlight(origin, n));
-        if (params.sample_count > 0u && params.indirect_energy > 0.0)
-            lighting += params.indirect_energy * indirect(origin, n, i);
-    }
+    vec3 lighting = integrate(i);
     // Receiver albedo is applied by Godot at display time, not baked here.
     for (uint k = 0; k < 3; ++k) output_data[3*i+k] = params.irradiance[k] * lighting[k];
 }

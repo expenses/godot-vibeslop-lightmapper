@@ -1,4 +1,6 @@
 #include "seams.hpp"
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <godot_cpp/classes/array_mesh.hpp>
 #include <godot_cpp/classes/image.hpp>
@@ -13,10 +15,22 @@ struct Vertex {
     Vector2 uv; // Pixel centers are integers.
 };
 
+// std430 layout: one vertex shared by every triangle referencing it.
+struct SampleVertex {
+    Vector4 position; // World space.
+    Vector4 uv;       // UV2 in atlas pixel coordinates.
+};
+struct SampleFace {
+    uint32_t a, b, c, flip;
+};
+static_assert(sizeof(SampleVertex) == 32 && sizeof(SampleFace) == 16);
+
 struct Atlas {
     int w, h;
     Pixels pixels;
-    PackedVector3Array samples, faces, hit_data;
+    PackedVector3Array faces, hit_data;
+    std::vector<SampleVertex> sample_vertices;
+    std::vector<SampleFace> sample_faces;
     bool casts_shadow = true;
     Transform3D world;
     Basis normal_matrix;
@@ -40,7 +54,7 @@ struct Atlas {
         open_edges.erase(it);
     }
 
-    bool triangle(Vertex a, Vertex b, Vertex c) {
+    bool triangle(Vertex a, Vertex b, Vertex c, uint32_t ia, uint32_t ib, uint32_t ic) {
         // Godot uses clockwise front faces. Shading normals only classify seams.
         Vector3 normal = (c.position - a.position).cross(b.position - a.position).normalized();
         // Keep BLAS primitive order and the matching UVs together, before
@@ -61,25 +75,14 @@ struct Atlas {
         edge(a, b);
         edge(b, c);
         edge(c, a);
-        if (area < 0)
+        if (area < 0) {
             std::swap(b, c);
-        Vector2 lo = a.uv.min(b.uv).min(c.uv).ceil();
-        Vector2 hi = a.uv.max(b.uv).max(c.uv).floor();
-        for (int y = lo.y; y <= hi.y; ++y) {
-            for (int x = lo.x; x <= hi.x; ++x) {
-                Vector2 p(x, y);
-                if ((b.uv - a.uv).cross(p - a.uv) < 0 || (c.uv - b.uv).cross(p - b.uv) < 0 ||
-                    (a.uv - c.uv).cross(p - c.uv) < 0)
-                    continue;
-                covered[y * w + x] = 1;
-                float u = (p - a.uv).cross(c.uv - a.uv) / std::abs(area);
-                float v = (b.uv - a.uv).cross(p - a.uv) / std::abs(area);
-                Vector3 pos = a.position + (b.position - a.position) * u + (c.position - a.position) * v;
-                int offset = 2 * (y * w + x);
-                samples[offset] = world.xform(pos);
-                samples[offset + 1] = normal_matrix.xform(normal).normalized();
-            }
+            std::swap(ib, ic);
         }
+        // UV winding may differ from geometry winding; preserve the original
+        // face normal even after swapping UV vertices and under mirrored transforms.
+        bool flip = (world.basis.determinant() < 0) != (area < 0);
+        sample_faces.push_back({ia, ib, ic, uint32_t(flip)});
         return true;
     }
 
@@ -139,10 +142,16 @@ class SunAtlasBaker : public RefCounted {
                 vertices[i] = {positions[i], normals.is_empty() ? Vector3() : normals[i].normalized(),
                                Vector2(rect.position) + uv[i] * Vector2(rect.size) - Vector2(0.5, 0.5)};
             }
+            const uint32_t base = atlas.sample_vertices.size();
+            for (const Vertex &v : vertices) {
+                Vector3 p = world.xform(v.position);
+                atlas.sample_vertices.push_back({Vector4(p.x, p.y, p.z, 0), Vector4(v.uv.x, v.uv.y, 0, 0)});
+            }
             int count = indices.is_empty() ? positions.size() : indices.size();
-            auto vertex = [&](int i) { return vertices[indices.is_empty() ? i : indices[i]]; };
+            auto index = [&](int i) { return uint32_t(indices.is_empty() ? i : indices[i]); };
             for (int i = 0; i + 2 < count; i += 3) {
-                triangles += atlas.triangle(vertex(i), vertex(i + 1), vertex(i + 2));
+                triangles += atlas.triangle(vertices[index(i)], vertices[index(i + 1)], vertices[index(i + 2)],
+                                             base + index(i), base + index(i + 1), base + index(i + 2));
             }
         }
         return triangles > 0;
@@ -154,16 +163,25 @@ class SunAtlasBaker : public RefCounted {
         ERR_FAIL_COND_V_MSG(size.x < 1 || size.y < 1 || size.x > 8192 || size.y > 8192, Dictionary(),
                             "Invalid atlas size or scene exceeds the 8192px atlas limit.");
         Atlas atlas(size.x, size.y);
-        atlas.samples.resize(2 * size.x * size.y);
-        atlas.samples.fill(Vector3());
         for (int i = 0; i < tiles.size(); ++i) {
             Dictionary tile = tiles[i];
             atlas.casts_shadow = tile.get("casts_shadow", true);
             ERR_FAIL_COND_V_MSG(!rasterize(atlas, tile["mesh"], tile["rect"], tile["world"]), Dictionary(),
                                 "Failed to rasterize mesh " + String(tile["path"]));
         }
-        PackedVector3Array lighting = shade.call(atlas.samples, size, atlas.faces, atlas.hit_data);
-        ERR_FAIL_COND_V_MSG(lighting.size() != size.x * size.y, Dictionary(), "Direct lighting failed.");
+        PackedByteArray vertices, indices;
+        vertices.resize(atlas.sample_vertices.size() * sizeof(SampleVertex));
+        indices.resize(atlas.sample_faces.size() * sizeof(SampleFace));
+        std::memcpy(vertices.ptrw(), atlas.sample_vertices.data(), vertices.size());
+        std::memcpy(indices.ptrw(), atlas.sample_faces.data(), indices.size());
+        Dictionary result = shade.call(vertices, indices, size, atlas.faces, atlas.hit_data);
+        ERR_FAIL_COND_V_MSG(!result.has("lighting") || !result.has("location_bitmasks"), Dictionary(), "Lightmap trace failed.");
+        PackedVector3Array lighting = result["lighting"];
+        PackedInt64Array masks = result["location_bitmasks"];
+        ERR_FAIL_COND_V_MSG(lighting.size() != size.x * size.y || masks.size() != lighting.size(), Dictionary(),
+                            "Lightmap trace returned an incorrect atlas size.");
+        for (int i = 0; i < masks.size(); ++i)
+            atlas.covered[i] = masks[i] != 0;
         std::copy_n(lighting.ptr(), lighting.size(), atlas.pixels.begin());
         atlas.dilate();
         atlas.seams.solve(atlas.pixels, atlas.covered);
@@ -171,7 +189,7 @@ class SunAtlasBaker : public RefCounted {
         PackedByteArray bytes;
         bytes.resize(atlas.pixels.size() * sizeof(Vector3));
         std::memcpy(bytes.ptrw(), atlas.pixels.data(), bytes.size());
-        Dictionary result;
+        result.clear();
         result["image"] = Image::create_from_data(size.x, size.y, false, Image::FORMAT_RGBF, bytes);
         result["seams"] = atlas.seams.edges;
         result["rms_before"] = atlas.seams.before;

@@ -2,6 +2,12 @@
 extends RefCounted
 
 const SHADERS := "res://addons/lightmap/shaders/"
+static func shader_source(filename: String) -> String:
+    var code := FileAccess.get_file_as_string(SHADERS + filename)
+    if code.contains('#include "shared.glsl"'):
+        code = code.replace('#include "shared.glsl"', FileAccess.get_file_as_string(SHADERS + "shared.glsl"))
+    return code
+
 var blockers := PackedVector3Array()
 var materials := PackedByteArray()
 var direction: Vector3
@@ -55,16 +61,16 @@ func _keep(rid: RID) -> RID:
         _resources.append(rid)
     return rid
 
-func shade(samples: PackedVector3Array, size: Vector2i, faces: PackedVector3Array, hits: PackedVector3Array) -> PackedVector3Array:
+func shade(sample_vertices: PackedByteArray, sample_faces: PackedByteArray, size: Vector2i, faces: PackedVector3Array, hits: PackedVector3Array) -> Dictionary:
     var rd := RenderingServer.create_local_rendering_device()
     if not rd or not rd.has_feature(RenderingDevice.SUPPORTS_RAYTRACING_PIPELINE):
         push_error("Sun baking requires a RenderingDevice with ray tracing pipelines.")
         if rd:
             rd.free()
-        return PackedVector3Array()
+        return {}
     var vertices := faces.duplicate()
     vertices.append_array(blockers)
-    var result := _trace(rd, samples, size, vertices, hits)
+    var result := _trace(rd, sample_vertices, sample_faces, size, vertices, hits)
     _resources.reverse()
     for rid in _resources:
         rd.free_rid(rid)
@@ -72,26 +78,26 @@ func shade(samples: PackedVector3Array, size: Vector2i, faces: PackedVector3Arra
     rd.free()
     return result
 
-func _trace(rd: RenderingDevice, samples: PackedVector3Array, size: Vector2i, faces: PackedVector3Array, hits: PackedVector3Array) -> PackedVector3Array:
+func _trace(rd: RenderingDevice, sample_vertices: PackedByteArray, sample_faces: PackedByteArray, size: Vector2i, faces: PackedVector3Array, hits: PackedVector3Array) -> Dictionary:
     var source := RDShaderSource.new()
-    source.source_raygen = FileAccess.get_file_as_string(SHADERS + "sun.rgen")
+    source.source_raygen = shader_source("sun.rgen")
     source.source_closest_hit = FileAccess.get_file_as_string(SHADERS + "sun.rchit")
     source.source_miss = FileAccess.get_file_as_string(SHADERS + "sun.rmiss")
     var spirv := rd.shader_compile_spirv_from_source(source)
     var errors := spirv.compile_error_raygen + spirv.compile_error_miss + spirv.compile_error_closest_hit
     if not errors.is_empty():
         push_error(errors)
-        return PackedVector3Array()
+        return {}
     var shader := _keep(rd.shader_create_from_spirv(spirv))
     if not shader.is_valid():
-        return PackedVector3Array()
+        return {}
     var stage := RDPipelineShader.new()
     stage.shader = shader
     var group := RDHitGroup.new()
     group.closest_hit_shader = stage
     var pipeline := _keep(rd.raytracing_pipeline_create([stage], [stage], [group], 1))
     if not pipeline.is_valid():
-        return PackedVector3Array()
+        return {}
     var sbt := _keep(rd.hit_sbt_create(pipeline, 1))
     var geometry := RDAccelerationStructureGeometry.new()
     geometry.flags = RenderingDevice.ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT
@@ -108,13 +114,21 @@ func _trace(rd: RenderingDevice, samples: PackedVector3Array, size: Vector2i, fa
     rd.hit_sbt_range_update(sbt, instance.hit_sbt_range, 0, PackedInt32Array([0]))
     var tlas := _keep(rd.tlas_create(1, 0))
     if rd.blas_build(instance.blas) != OK or rd.tlas_build(tlas, [instance]) != OK:
-        return PackedVector3Array()
-    var inputs := _keep(rd.storage_buffer_create(samples.size() * 12, samples.to_byte_array()))
-    var output := _keep(rd.storage_buffer_create(size.x * size.y * 12))
+        return {}
+    var pixel_count := size.x * size.y
+    var inputs := _keep(rd.storage_buffer_create(pixel_count * 8))
+    var output := _keep(rd.storage_buffer_create(pixel_count * 12))
     var triangles := _keep(rd.storage_buffer_create(maxi(4, hits.size() * 12), hits.to_byte_array()))
     var surface := _keep(rd.storage_buffer_create(maxi(4, materials.size()), materials))
+    var locations := _keep(rd.storage_buffer_create(pixel_count * 64 * 4))
+    var vertex_buffer := _keep(rd.storage_buffer_create(maxi(32, sample_vertices.size()), sample_vertices))
+    var face_buffer := _keep(rd.storage_buffer_create(maxi(16, sample_faces.size()), sample_faces))
+    rd.buffer_clear(inputs, 0, pixel_count * 8)
+    rd.buffer_clear(locations, 0, pixel_count * 64 * 4)
+    if not _coverage(rd, vertex_buffer, face_buffer, inputs, locations, size, sample_faces.size() / 16):
+        return {}
     var bindings: Array[RDUniform] = []
-    for rid: RID in [tlas, inputs, output, triangles, surface]:
+    for rid: RID in [tlas, inputs, output, triangles, surface, locations, vertex_buffer, face_buffer]:
         var u := RDUniform.new()
         u.binding = bindings.size()
         u.uniform_type = RenderingDevice.UNIFORM_TYPE_ACCELERATION_STRUCTURE if rid == tlas else RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER
@@ -122,7 +136,7 @@ func _trace(rd: RenderingDevice, samples: PackedVector3Array, size: Vector2i, fa
         bindings.append(u)
     var uniforms := _keep(rd.uniform_set_create(bindings, shader, 0))
     if not uniforms.is_valid():
-        return PackedVector3Array()
+        return {}
     var params := PackedFloat32Array([direction.x, direction.y, direction.z, 0,
         irradiance.x, irradiance.y, irradiance.z, 0, 0, indirect_energy]).to_byte_array()
     params.encode_u32(12, sample_count)
@@ -136,4 +150,36 @@ func _trace(rd: RenderingDevice, samples: PackedVector3Array, size: Vector2i, fa
     rd.raytracing_list_end()
     rd.submit()
     rd.sync()
-    return rd.buffer_get_data(output).to_vector3_array()
+    return {"lighting": rd.buffer_get_data(output).to_vector3_array(),
+        "location_bitmasks": rd.buffer_get_data(inputs).to_int64_array(),
+        "triangle_indices": rd.buffer_get_data(locations).to_int32_array()}
+
+func _coverage(rd: RenderingDevice, geometry: RID, faces: RID, masks: RID, indices: RID, size: Vector2i, count: int) -> bool:
+    var source := RDShaderSource.new()
+    source.source_compute = shader_source("coverage.comp")
+    var spirv := rd.shader_compile_spirv_from_source(source)
+    if not spirv.compile_error_compute.is_empty():
+        push_error(spirv.compile_error_compute)
+        return false
+    var shader := _keep(rd.shader_create_from_spirv(spirv))
+    var pipeline := _keep(rd.compute_pipeline_create(shader))
+    if not pipeline.is_valid():
+        return false
+    var bindings: Array[RDUniform] = []
+    for buffer: RID in [geometry, faces, masks, indices]:
+        var u := RDUniform.new()
+        u.binding = bindings.size()
+        u.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER
+        u.add_id(buffer)
+        bindings.append(u)
+    var uniforms := _keep(rd.uniform_set_create(bindings, shader, 0))
+    if not uniforms.is_valid():
+        return false
+    var params := PackedInt32Array([size.x, size.y, count]).to_byte_array()
+    var list := rd.compute_list_begin()
+    rd.compute_list_bind_compute_pipeline(list, pipeline)
+    rd.compute_list_bind_uniform_set(list, uniforms, 0)
+    rd.compute_list_set_push_constant(list, params, params.size())
+    rd.compute_list_dispatch(list, count, 1, 1)
+    rd.compute_list_end()
+    return true

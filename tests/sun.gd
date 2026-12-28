@@ -71,8 +71,11 @@ func run() -> void:
     print(result)
     quit()
 
-func capture(samples: PackedVector3Array, size: Vector2i, faces: PackedVector3Array, hits: PackedVector3Array) -> PackedVector3Array:
-    var raw := baker.shade(samples, size, faces, hits)
+func capture(vertices: PackedByteArray, indices: PackedByteArray, size: Vector2i, faces: PackedVector3Array, hits: PackedVector3Array) -> Dictionary:
+    var traced := baker.shade(vertices, indices, size, faces, hits)
+    if traced.is_empty():
+        return {}
+    var raw: PackedVector3Array = traced.lighting
     faces.append_array(baker.blockers)
     var file := FileAccess.open(output_dir.path_join("sun.bin"), FileAccess.WRITE)
     var fixture_scene := OS.get_cmdline_user_args().size() == 1
@@ -88,6 +91,13 @@ func capture(samples: PackedVector3Array, size: Vector2i, faces: PackedVector3Ar
     file.store_buffer(PackedFloat32Array([baker.direction.x, baker.direction.y, baker.direction.z,
         baker.irradiance.x, baker.irradiance.y, baker.irradiance.z]).to_byte_array())
     file.store_buffer(faces.to_byte_array())
-    file.store_buffer(samples.to_byte_array())
+    var masks: PackedInt64Array = traced.location_bitmasks
+    var ids: PackedInt32Array = traced.triangle_indices
+    file.store_32(vertices.size())
+    file.store_32(indices.size())
+    file.store_buffer(masks.to_byte_array())
+    file.store_buffer(ids.to_byte_array())
+    file.store_buffer(vertices)
+    file.store_buffer(indices)
     file.store_buffer(raw.to_byte_array())
-    return raw
+    return traced

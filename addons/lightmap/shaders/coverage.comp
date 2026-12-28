@@ -1,0 +1,45 @@
+#version 450
+#include "shared.glsl"
+
+// One workgroup per UV triangle. Threads divide its covered texel rectangle.
+// Atomics make overlapping UV triangles deterministic: the largest triangle
+// index owns each location, without inter-workgroup synchronization.
+layout(local_size_x = 64) in;
+struct SampleVertex { vec4 position; vec4 uv; };
+layout(set = 0, binding = 0, std430) readonly buffer Vertices { SampleVertex vertices[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Tris { uvec4 tris[]; };
+layout(set = 0, binding = 2, std430) buffer Masks { uvec2 location_bitmasks[]; };
+layout(set = 0, binding = 3, std430) buffer Indices { uint triangle_indices[]; };
+layout(push_constant, std430) uniform Params { ivec2 size; uint count; } params;
+
+void main() {
+    uint id = gl_WorkGroupID.x;
+    if (id >= params.count) return;
+    uvec3 tri = tris[id].xyz;
+    vec2 uv[3] = vec2[](vertices[tri.x].uv.xy, vertices[tri.y].uv.xy, vertices[tri.z].uv.xy);
+    ivec2 lo = clamp(ivec2(floor(min(uv[0], min(uv[1], uv[2])) + 0.5)), ivec2(0), params.size);
+    ivec2 hi = clamp(ivec2(ceil(max(uv[0], max(uv[1], uv[2])) + 0.5)), ivec2(0), params.size);
+    ivec2 extent = hi - lo;
+    for (int linear = int(gl_LocalInvocationID.x); linear < extent.x * extent.y; linear += 64) {
+        ivec2 coord = lo + ivec2(linear % extent.x, linear / extent.x);
+        vec2 p = vec2(coord);
+        uvec2 bits = uvec2(0);
+        for (uint bit = 0u; bit < 64u; ++bit) {
+            vec2 q = p + sample_offset(bit);
+            bool inside = true;
+            for (int k = 0; k < 3; ++k) {
+                vec2 a = uv[k];
+                vec2 edge = uv[(k + 1) % 3] - a;
+                inside = inside && edge.x * (q.y - a.y) - edge.y * (q.x - a.x) >= 0.0;
+            }
+            if (inside) bits[bit >> 5u] |= 1u << (bit & 31u);
+        }
+        if ((bits.x | bits.y) == 0u) continue;
+        uint pixel = uint(coord.y * params.size.x + coord.x);
+        atomicOr(location_bitmasks[pixel].x, bits.x);
+        atomicOr(location_bitmasks[pixel].y, bits.y);
+        for (uint bit = 0u; bit < 64u; ++bit)
+            if ((bits[bit >> 5u] & (1u << (bit & 31u))) != 0u)
+                atomicMax(triangle_indices[64u * pixel + bit], id + 1u);
+    }
+}
