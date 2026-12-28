@@ -16,6 +16,9 @@ struct Vertex {
 struct Atlas {
     int w, h;
     Pixels pixels;
+    PackedVector3Array samples;
+    Transform3D world;
+    Basis normal_matrix;
     std::vector<uint8_t> covered;
     SeamSystem seams;
     std::map<std::pair<Vector3, Vector3>, std::pair<Vertex, Vertex>> open_edges;
@@ -59,7 +62,12 @@ struct Atlas {
                     (a.uv - c.uv).cross(p - c.uv) < 0)
                     continue;
                 covered[y * w + x] = 1;
-                pixels[y * w + x] = normal * 0.5f + Vector3(0.5, 0.5, 0.5);
+                float u = (p - a.uv).cross(c.uv - a.uv) / std::abs(area);
+                float v = (b.uv - a.uv).cross(p - a.uv) / std::abs(area);
+                Vector3 pos = a.position + (b.position - a.position) * u + (c.position - a.position) * v;
+                int offset = 2 * (y * w + x);
+                samples[offset] = world.xform(pos);
+                samples[offset + 1] = normal_matrix.xform(normal).normalized();
             }
         }
         return true;
@@ -87,22 +95,21 @@ struct Atlas {
     }
 };
 
-class FaceNormalBaker : public RefCounted {
-    GDCLASS(FaceNormalBaker, RefCounted)
+class SunAtlasBaker : public RefCounted {
+    GDCLASS(SunAtlasBaker, RefCounted)
   protected:
     static void _bind_methods() {
-        ClassDB::bind_static_method("FaceNormalBaker", D_METHOD("bake", "mesh", "size"),
-                                    &FaceNormalBaker::bake);
+        ClassDB::bind_static_method("SunAtlasBaker", D_METHOD("bake", "tiles", "size", "shade"),
+                                    &SunAtlasBaker::bake);
     }
 
-  public:
-    static Dictionary bake(const Ref<ArrayMesh> &mesh, Vector2i size) {
-        ERR_FAIL_COND_V(mesh.is_null(), Dictionary());
-        if (size == Vector2i())
-            size = mesh->get_lightmap_size_hint();
-        ERR_FAIL_COND_V_MSG(size.x < 1 || size.y < 1 || size.x > 8192 || size.y > 8192, Dictionary(),
-                            "Missing or invalid atlas size. Supply the UV2 unwrap resolution.");
-        Atlas atlas(size.x, size.y);
+    static bool rasterize(Atlas &atlas, const Ref<ArrayMesh> &mesh, Rect2i rect, Transform3D world) {
+        ERR_FAIL_COND_V(mesh.is_null() || !rect.has_area() || !Rect2i(0, 0, atlas.w, atlas.h).encloses(rect), false);
+        ERR_FAIL_COND_V(world.basis.determinant() == 0, false);
+        atlas.world = world;
+        atlas.normal_matrix = world.basis.inverse().transposed();
+        // Match edges across surfaces, but never across unrelated instances.
+        atlas.open_edges.clear();
         int triangles = 0;
         for (int s = 0; s < mesh->get_surface_count(); ++s) {
             if (mesh->surface_get_primitive_type(s) != Mesh::PRIMITIVE_TRIANGLES)
@@ -112,15 +119,15 @@ class FaceNormalBaker : public RefCounted {
             PackedVector3Array normals = arrays[Mesh::ARRAY_NORMAL];
             PackedVector2Array uv = arrays[Mesh::ARRAY_TEX_UV2];
             PackedInt32Array indices = arrays[Mesh::ARRAY_INDEX];
-            ERR_FAIL_COND_V_MSG(uv.size() != positions.size(), Dictionary(),
+            ERR_FAIL_COND_V_MSG(uv.size() != positions.size(), false,
                                 "Generate lightmap UV2 before baking.");
             std::vector<Vertex> vertices(positions.size());
             for (int i = 0; i < positions.size(); ++i) {
                 ERR_FAIL_COND_V_MSG(!uv[i].is_finite() || uv[i].x < 0 || uv[i].x > 1 || uv[i].y < 0 ||
                                         uv[i].y > 1,
-                                    Dictionary(), "UV2 must be inside the atlas.");
+                                    false, "UV2 must be inside the atlas.");
                 vertices[i] = {positions[i], normals.is_empty() ? Vector3() : normals[i].normalized(),
-                               uv[i] * Vector2(size) - Vector2(0.5, 0.5)};
+                               Vector2(rect.position) + uv[i] * Vector2(rect.size) - Vector2(0.5, 0.5)};
             }
             int count = indices.is_empty() ? positions.size() : indices.size();
             auto vertex = [&](int i) { return vertices[indices.is_empty() ? i : indices[i]]; };
@@ -128,7 +135,25 @@ class FaceNormalBaker : public RefCounted {
                 triangles += atlas.triangle(vertex(i), vertex(i + 1), vertex(i + 2));
             }
         }
-        ERR_FAIL_COND_V_MSG(!triangles, Dictionary(), "No triangles with usable UV2.");
+        return triangles > 0;
+    }
+
+  public:
+    static Dictionary bake(const Array &tiles, Vector2i size, Callable shade) {
+        ERR_FAIL_COND_V(tiles.is_empty() || !shade.is_valid(), Dictionary());
+        ERR_FAIL_COND_V_MSG(size.x < 1 || size.y < 1 || size.x > 8192 || size.y > 8192, Dictionary(),
+                            "Invalid atlas size or scene exceeds the 8192px atlas limit.");
+        Atlas atlas(size.x, size.y);
+        atlas.samples.resize(2 * size.x * size.y);
+        atlas.samples.fill(Vector3());
+        for (int i = 0; i < tiles.size(); ++i) {
+            Dictionary tile = tiles[i];
+            ERR_FAIL_COND_V_MSG(!rasterize(atlas, tile["mesh"], tile["rect"], tile["world"]), Dictionary(),
+                                "Failed to rasterize mesh " + String(tile["path"]));
+        }
+        PackedVector3Array lighting = shade.call(atlas.samples, size);
+        ERR_FAIL_COND_V_MSG(lighting.size() != size.x * size.y, Dictionary(), "Direct lighting failed.");
+        std::copy_n(lighting.ptr(), lighting.size(), atlas.pixels.begin());
         atlas.dilate();
         atlas.seams.solve(atlas.pixels, atlas.covered);
         static_assert(sizeof(Vector3) == 3 * sizeof(float));
@@ -152,7 +177,7 @@ extern "C" GDExtensionBool GDE_EXPORT lightmap_init(GDExtensionInterfaceGetProcA
     GDExtensionBinding::InitObject binding(get_proc, library, init);
     binding.register_initializer([](ModuleInitializationLevel level) {
         if (level == MODULE_INITIALIZATION_LEVEL_SCENE)
-            GDREGISTER_CLASS(lightmap::FaceNormalBaker);
+            GDREGISTER_CLASS(lightmap::SunAtlasBaker);
     });
     binding.register_terminator([](ModuleInitializationLevel) {});
     binding.set_minimum_library_initialization_level(MODULE_INITIALIZATION_LEVEL_SCENE);

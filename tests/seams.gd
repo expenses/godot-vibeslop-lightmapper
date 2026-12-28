@@ -19,9 +19,19 @@ func fixture(hard: bool) -> ArrayMesh:
     mesh.lightmap_size_hint = Vector2i(64, 64)
     return mesh
 
+func shade(samples: PackedVector3Array, size: Vector2i) -> PackedVector3Array:
+    var lighting := PackedVector3Array()
+    for i in size.x * size.y:
+        lighting.append(Vector3.ONE * maxf(0, samples[2*i+1].z))
+    return lighting
+
+func bake(hard: bool) -> Dictionary:
+    var tile := {"mesh": fixture(hard), "rect": Rect2i(0, 0, 64, 64), "world": Transform3D.IDENTITY}
+    return SunAtlasBaker.bake([tile], Vector2i(64, 64), shade)
+
 func _initialize() -> void:
-    var hard := FaceNormalBaker.bake(fixture(true), Vector2i.ZERO)
-    var smooth := FaceNormalBaker.bake(fixture(false), Vector2i.ZERO)
+    var hard := bake(true)
+    var smooth := bake(false)
     if hard.seams != 0 or smooth.seams != 1 or smooth.rms_before < 0.1 or smooth.rms_after > 0.01:
         print(hard, smooth)
         quit(1)
@@ -29,7 +39,7 @@ func _initialize() -> void:
     var image: Image = smooth.image
     var a := image.get_pixel(10, 0).lerp(image.get_pixel(11, 0), 0.5)
     var b := image.get_pixel(47, 42).lerp(image.get_pixel(48, 42), 0.5)
-    if abs(a.g - b.g) > 0.01 or not image.get_pixel(3, 3).is_equal_approx(Color(0.5, 0.5, 1)):
+    if abs(a.g - b.g) > 0.01 or not image.get_pixel(3, 3).is_equal_approx(Color.WHITE):
         print(a, b, image.get_pixel(3, 3))
         quit(1)
         return
