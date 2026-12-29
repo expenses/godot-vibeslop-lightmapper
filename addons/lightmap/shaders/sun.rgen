@@ -2,6 +2,7 @@
 #extension GL_EXT_ray_tracing : require
 #extension GL_EXT_nonuniform_qualifier : require
 #include "shared.glsl"
+#include "sobol.glsl"
 #include "lighting.glsl"
 
 // Two 32-bit words avoid requiring shaderInt64.
@@ -16,10 +17,8 @@ vec3 integrate(uint index) {
     // to maintain angular sampling density without taking 64 rays per point.
     uint rounds = (params.sample_count + count - 1u) / count;
     uint total = rounds * count;
-    vec2 scramble = pixel_scramble(index);
     float direct = 0.0;
     vec3 indirect = vec3(0);
-    uint rank = 0u;
     while ((bits.x | bits.y) != 0u) {
         uint word = bits.x != 0u ? 0u : 1u;
         uint bit = word * 32u + uint(findLSB(bits[word]));
@@ -35,10 +34,10 @@ vec3 integrate(uint index) {
         vec3 origin = offset_ray(p, geometric);
         direct += sunlight(origin, n);
         if (params.max_bounces > 0u) {
-            for (uint s = rank; s < total; s += count)
-                indirect += bounce(origin, hemisphere_ray(n, scramble, s, total), s, index);
+            uint seed = sobol_seed(gl_LaunchIDEXT.xy, bit + 1u);
+            for (uint s = 0u; s < rounds; ++s)
+                indirect += bounce(origin, hemisphere_ray(n, seed, s, 1u), s, seed);
         }
-        ++rank;
     }
     return vec3(direct / float(count)) + indirect / float(max(total, 1u));
 }

@@ -4,7 +4,7 @@ extends RefCounted
 const SHADERS := "res://addons/lightmap/shaders/"
 static func shader_source(filename: String) -> String:
     var code := FileAccess.get_file_as_string(SHADERS + filename)
-    for include in ["shared.glsl", "lighting.glsl"]:
+    for include in ["shared.glsl", "sobol.glsl", "lighting.glsl"]:
         code = code.replace('#include "%s"' % include, FileAccess.get_file_as_string(SHADERS + include))
     return code
 

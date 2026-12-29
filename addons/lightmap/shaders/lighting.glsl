@@ -31,19 +31,9 @@ layout(push_constant, std430) uniform Params {
 } params;
 
 const float PI = 3.14159265359;
-const float UINT32_TO_UNIT = exp2(-32.0);
 // BaseMaterial3D DiffuseMode and SpecularMode values from Godot.
 const uint DIFFUSE_BURLEY = 0u;
 const uint SPECULAR_SCHLICK_GGX = 0u;
-
-// Independent per-texel rotations keep adjacent texels from tracing the same rays.
-vec2 pixel_scramble(uint pixel_index) {
-    const uint GOLDEN_RATIO_HASH = 2654435761u;
-    const uint RADIAL_HASH = 2246822519u; // Separate odd multiplier to decorrelate the radial offset.
-    float angular = float(bitfieldReverse(pixel_index * GOLDEN_RATIO_HASH)) * UINT32_TO_UNIT;
-    float radial = float((pixel_index ^ (pixel_index >> 16)) * RADIAL_HASH) * UINT32_TO_UNIT;
-    return vec2(angular, radial);
-}
 
 // Wächter & Binder, Ray Tracing Gems ch. 6. Move by representable steps
 // outside the surface, with a small absolute fallback near the origin.
@@ -201,18 +191,6 @@ vec3 sun_response(SurfaceHit surface, vec3 view) {
                            surface.normal, view, nl);
 }
 
-float radical_inverse(uint index, uint base) {
-    float inverse_base = 1.0 / float(base);
-    float scale = inverse_base;
-    float value = 0.0;
-    while (index != 0u) {
-        value += float(index % base) * scale;
-        index /= base;
-        scale *= inverse_base;
-    }
-    return value;
-}
-
 vec3 cosine_direction(vec3 n, vec2 uv) {
     vec3 t = normalize(cross(abs(n.z) < 0.99 ? vec3(0, 0, 1) : vec3(1, 0, 0), n));
     vec3 b = cross(n, t);
@@ -220,26 +198,15 @@ vec3 cosine_direction(vec3 n, vec2 uv) {
     return sqrt(uv.x) * (cos(phi) * t + sin(phi) * b) + sqrt(1.0 - uv.x) * n;
 }
 
-// Shared cosine-hemisphere estimator: first camera and lightmap bounce.
-vec3 hemisphere_ray(vec3 n, vec2 scramble, uint sequence_index, uint count) {
-    vec2 uv = fract(vec2((float(sequence_index) + 0.5) / float(count) + scramble.y,
-                         float(bitfieldReverse(sequence_index)) * UINT32_TO_UNIT + scramble.x));
-    return cosine_direction(n, uv);
-}
-
-// Later path dimensions must not reuse the first bounce's two sample dimensions.
-vec3 deeper_hemisphere_ray(vec3 n, vec2 scramble, uint sequence_index, uint depth) {
-    uint radial_base = 7u + 6u * depth;
-    uint angular_base = 11u + 6u * depth;
-    vec2 uv = fract(vec2(radical_inverse(sequence_index + 1u, radial_base) + scramble.y,
-                         radical_inverse(sequence_index + 1u, angular_base) + scramble.x));
-    return cosine_direction(n, uv);
+// Dimension set 0 is camera jitter, 1 the first bounce, and 2+ later bounces.
+vec3 hemisphere_ray(vec3 n, uint seed, uint sample_index, uint dimension_set) {
+    return cosine_direction(n, sobol_2d(sample_index, dimension_set, seed));
 }
 
 // Unit-sun response along a path with exactly one ray per bounce. For one
 // bounce this is the former bounce() estimator; further bounces multiply
 // pi * BRDF at each additional cosine-weighted direction.
-vec3 bounce(vec3 origin, vec3 ray, uint sample_index, uint pixel_index) {
+vec3 bounce(vec3 origin, vec3 ray, uint sample_index, uint seed) {
     vec3 response = vec3(0.0);
     vec3 throughput = vec3(1.0);
     for (uint depth = 0u; depth < params.max_bounces; ++depth) {
@@ -247,9 +214,7 @@ vec3 bounce(vec3 origin, vec3 ray, uint sample_index, uint pixel_index) {
         if (!surface.valid) break;
         response += throughput * sun_response(surface, -ray);
         if (depth + 1u == params.max_bounces) break;
-        // Different per-depth rotations avoid retracing the same directions.
-        vec2 scramble = pixel_scramble(pixel_index + depth + 2u);
-        vec3 next_ray = deeper_hemisphere_ray(surface.normal, scramble, sample_index, depth);
+        vec3 next_ray = hemisphere_ray(surface.normal, seed, sample_index, depth + 2u);
         float cosine = max(0.0, dot(surface.normal, next_ray));
         throughput *= reflection(next_ray, surface.base, surface.metal, surface.rough,
                                  surface.specular_strength, surface.diffuse_mode, surface.specular_mode,
