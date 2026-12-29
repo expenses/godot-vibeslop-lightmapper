@@ -22,12 +22,14 @@ layout(push_constant, std430) uniform Params {
     Sun sun;
     uint sample_count;
     uint triangle_count;
-    uint max_bounces; // Secondary surface hits; zero means direct sun only.
+    uint max_bounces; // Secondary surface hits; zero means direct sun only (up to five).
     // Used only by camera.rgen; keep a common descriptor and push-constant layout.
     vec4 camera_eye;
     vec4 camera_right;
     vec4 camera_up;
     vec4 camera_forward;
+    uint min_samples; // Minimum indirect rays per texel before convergence testing.
+    float relative_error; // 95% confidence half-width as a fraction of the mean.
 } params;
 
 const float PI = 3.14159265359;
@@ -219,6 +221,15 @@ vec3 bounce(vec3 origin, vec3 ray, uint sample_index, uint seed) {
         throughput *= reflection(next_ray, surface.base, surface.metal, surface.rough,
                                  surface.specular_strength, surface.diffuse_mode, surface.specular_mode,
                                  surface.normal, -ray, cosine);
+        // After two secondary hits, terminate low-throughput paths. Dividing
+        // survivors by their probability preserves the expected radiance.
+        if (depth >= 1u) {
+            float energy = max(throughput.r, max(throughput.g, throughput.b));
+            if (energy == 0.0) break;
+            float survival = clamp(energy, 0.1, 1.0);
+            if (sobol_2d(sample_index, depth + 8u, seed).x >= survival) break;
+            throughput /= survival;
+        }
         origin = surface.origin;
         ray = next_ray;
     }

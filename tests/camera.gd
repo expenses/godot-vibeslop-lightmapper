@@ -82,7 +82,7 @@ func capture(vertices: PackedByteArray, tris: PackedByteArray, size: Vector2i,
         positions: PackedVector3Array, indices: PackedByteArray) -> Dictionary:
     baker.sun.sample_count = CAMERA_SAMPLES
     var frames: Array[PackedVector3Array] = []
-    for depth in 3:
+    for depth in 6:
         baker.sun.max_bounces = depth
         var pixels := baker.sun.render_camera(vertices, tris, positions, indices, SIZE, EYE, TARGET, FOV)
         if pixels.size() != SIZE.x * SIZE.y:
@@ -118,7 +118,7 @@ func capture(vertices: PackedByteArray, tris: PackedByteArray, size: Vector2i,
     # diagnostic camera. All contributions are nonnegative in this scene.
     var previous := Vector3.ZERO
     var last_result := {}
-    for depth in 3:
+    for depth in [0, 1, 2, 5]:
         baker.sun.max_bounces = depth
         last_result = baker.sun.shade(vertices, tris, size, positions, indices)
         if last_result.is_empty():

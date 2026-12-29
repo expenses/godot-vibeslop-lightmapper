@@ -5,7 +5,7 @@ godot_test := godot + " --resolution 256x256"
 
 default: test
 
-test: seams materials indirect camera sun apply castle
+test: seams materials adaptive indirect camera sun apply castle
 
 seams:
     {{godot_test}} -s tests/seams.gd
@@ -18,13 +18,16 @@ indirect:
     {{godot_test}} -s tests/indirect.gd -- "{{justfile_directory()}}/build/tests/indirect.json"
     uv run --python 3.12 tests/indirect.py build/tests/indirect.json
 
+adaptive:
+    {{godot_test}} -s tests/adaptive.gd
+
 camera:
     mkdir -p build/tests
     {{godot_test}} -s tests/camera.gd -- "{{justfile_directory()}}/build/tests/camera.bin"
     uv run --python 3.12 tests/camera.py build/tests/camera.bin
     {{godot_test}} -s tests/camera.gd -- "{{justfile_directory()}}/build/tests/camera_lambert.bin" lambert
     uv run --python 3.12 tests/camera.py build/tests/camera_lambert.bin
-    @echo 'Default and Lambert camera depths 0, 1, 2: build/tests/camera*_<depth>_godot.exr and build/tests/camera*_<depth>_mitsuba.exr'
+    @echo 'Default and Lambert camera depths 0 through 5: build/tests/camera*_<depth>_godot.exr and build/tests/camera*_<depth>_mitsuba.exr'
 
 sun:
     mkdir -p build/tests/sun

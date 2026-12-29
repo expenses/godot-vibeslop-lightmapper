@@ -14,7 +14,9 @@ var textures: Array[Dictionary] = []
 var _material_cache := {}
 var direction: Vector3
 var irradiance: Vector3
-var sample_count := 64
+var sample_count := 512 # Maximum indirect rays per texel.
+var min_samples := 64
+var relative_error := 0.05 # 95% confidence half-width relative to mean.
 var max_bounces := 1
 var _resources: Array[RID] = []
 
@@ -136,8 +138,12 @@ func render_camera(sample_vertices: PackedByteArray, sample_tris: PackedByteArra
 
 func _run(sample_vertices: PackedByteArray, sample_tris: PackedByteArray, size: Vector2i,
         positions: PackedVector3Array, indices: PackedByteArray, camera: Dictionary) -> Dictionary:
-    if max_bounces < 0:
-        push_error("max_bounces must be nonnegative.")
+    if max_bounces < 0 or max_bounces > 5:
+        push_error("max_bounces must be between 0 and 5.")
+        return {}
+    if sample_count < 1 or (camera.is_empty() and (min_samples < 1 or min_samples > sample_count or
+            relative_error < 0.0 or relative_error > 1.0)):
+        push_error("Sun sampling requires max samples >= 1, 1 <= min samples <= max samples, and relative error in [0, 1].")
         return {}
     var rd := RenderingServer.create_local_rendering_device()
     if not rd or not rd.has_feature(RenderingDevice.SUPPORTS_RAYTRACING_PIPELINE):
@@ -196,6 +202,7 @@ func _trace(rd: RenderingDevice, sample_vertices: PackedByteArray, sample_tris: 
     var pixel_count := size.x * size.y
     var inputs := _keep(rd.storage_buffer_create(8 if camera_mode else pixel_count * 8))
     var output := _keep(rd.storage_buffer_create(pixel_count * 12))
+    var sample_counts := _keep(rd.storage_buffer_create(4 if camera_mode else pixel_count * 4))
     var surface := _keep(rd.storage_buffer_create(maxi(80, material_data.size()), material_data))
     var locations := _keep(rd.storage_buffer_create(4 if camera_mode else pixel_count * 64 * 4))
     var vertex_buffer := _keep(rd.storage_buffer_create(maxi(64, sample_vertices.size()), sample_vertices))
@@ -207,7 +214,7 @@ func _trace(rd: RenderingDevice, sample_vertices: PackedByteArray, sample_tris: 
             return {}
     var bindings: Array[RDUniform] = []
     var buffer_bindings := {0: tlas, 2: output, 3: surface, 5: vertex_buffer, 6: tri_buffer} if camera_mode else \
-        {0: tlas, 1: inputs, 2: output, 3: surface, 4: locations, 5: vertex_buffer, 6: tri_buffer}
+        {0: tlas, 1: inputs, 2: output, 3: surface, 4: locations, 5: vertex_buffer, 6: tri_buffer, 8: sample_counts}
     for binding: int in buffer_bindings:
         var rid: RID = buffer_bindings[binding]
         var u := RDUniform.new()
@@ -244,18 +251,20 @@ func _trace(rd: RenderingDevice, sample_vertices: PackedByteArray, sample_tris: 
     if not uniforms.is_valid():
         return {}
     # std430: Sun at 0; sample count 32, triangle count 36, bounce count 40;
-    # camera vectors at 48, 64, 80, 96.
+    # camera vectors at 48, 64, 80, 96; min samples at 112, error at 116.
     var values := PackedFloat32Array([direction.x, direction.y, direction.z, 0,
         irradiance.x, irradiance.y, irradiance.z, 0, 0, 0, 0, 0])
     if camera_mode:
         for name in ["eye", "right", "up", "forward"]:
             var v: Vector3 = camera[name]
             values.append_array(PackedFloat32Array([v.x, v.y, v.z, 0]))
-    values.resize(28)
+    values.resize(30)
     var params := values.to_byte_array()
     params.encode_u32(32, sample_count)
     params.encode_u32(36, indices.size() / 12)
     params.encode_u32(40, max_bounces)
+    params.encode_u32(112, min_samples)
+    params.encode_float(116, relative_error)
     var list := rd.raytracing_list_begin()
     rd.raytracing_list_bind_raytracing_pipeline(list, pipeline)
     rd.raytracing_list_bind_uniform_set(list, uniforms, 0)
@@ -266,6 +275,7 @@ func _trace(rd: RenderingDevice, sample_vertices: PackedByteArray, sample_tris: 
     rd.sync()
     var result := {"lighting": rd.buffer_get_data(output).to_vector3_array()}
     if not camera_mode:
+        result["sample_counts"] = rd.buffer_get_data(sample_counts).to_int32_array()
         result["location_bitmasks"] = rd.buffer_get_data(inputs).to_int64_array()
         result["triangle_indices"] = rd.buffer_get_data(locations).to_int32_array()
     return result

@@ -8,38 +8,75 @@
 // Two 32-bit words avoid requiring shaderInt64.
 layout(set = 0, binding = 1, std430) readonly buffer Masks { uvec2 location_bitmasks[]; };
 layout(set = 0, binding = 4, std430) readonly buffer Indices { uint triangle_indices[]; };
+layout(set = 0, binding = 8, std430) writeonly buffer SampleCounts { uint sample_counts[]; };
+
+void location(uint index, uint bit, out vec3 origin, out vec3 normal) {
+    uvec4 tri = tris[triangle_indices[index * 64u + bit] - 1u];
+    SampleVertex va = vertices[tri.x], vb = vertices[tri.y], vc = vertices[tri.z];
+    vec2 uv = vec2(gl_LaunchIDEXT.xy) + sample_offset(bit);
+    vec3 bary = barycentrics2d(uv, va.uv.zw, vb.uv.zw, vc.uv.zw);
+    vec3 geometric = normalize(cross(vc.position.xyz - va.position.xyz, vb.position.xyz - va.position.xyz));
+    normal = shading_normal(tri.w & ~NO_UV2, va, vb, vc, bary, geometric);
+    origin = offset_ray(shadow_terminator_position(va, vb, vc, bary, geometric), geometric);
+}
 
 vec3 integrate(uint index) {
-    uvec2 bits = location_bitmasks[index];
-    uint count = uint(bitCount(bits.x) + bitCount(bits.y));
-    if (count == 0u) return vec3(0);
-    // Give each valid origin the same weight. Reuse origins on partial texels
-    // to maintain angular sampling density without taking 64 rays per point.
-    uint rounds = (params.sample_count + count - 1u) / count;
-    uint total = rounds * count;
+    uvec2 coverage = location_bitmasks[index];
+    uint count = uint(bitCount(coverage.x) + bitCount(coverage.y));
+    sample_counts[index] = 0u;
+    if (count == 0u) return vec3(0.0);
+
     float direct = 0.0;
-    vec3 indirect = vec3(0);
+    uvec2 bits = coverage;
     while ((bits.x | bits.y) != 0u) {
         uint word = bits.x != 0u ? 0u : 1u;
         uint bit = word * 32u + uint(findLSB(bits[word]));
         bits[word] &= bits[word] - 1u;
-        uvec4 tri = tris[triangle_indices[index * 64u + bit] - 1u];
-        uvec3 ids = tri.xyz;
-        SampleVertex va = vertices[ids.x], vb = vertices[ids.y], vc = vertices[ids.z];
-        vec2 uv = vec2(gl_LaunchIDEXT.xy) + sample_offset(bit);
-        vec3 bary = barycentrics2d(uv, va.uv.zw, vb.uv.zw, vc.uv.zw);
-        vec3 geometric = normalize(cross(vc.position.xyz - va.position.xyz, vb.position.xyz - va.position.xyz));
-        vec3 n = shading_normal(tri.w & ~NO_UV2, va, vb, vc, bary, geometric);
-        vec3 p = shadow_terminator_position(va, vb, vc, bary, geometric);
-        vec3 origin = offset_ray(p, geometric);
-        direct += sunlight(origin, n);
-        if (params.max_bounces > 0u) {
-            uint seed = sobol_seed(gl_LaunchIDEXT.xy, bit + 1u);
-            for (uint s = 0u; s < rounds; ++s)
-                indirect += bounce(origin, hemisphere_ray(n, seed, s, 1u), s, seed);
-        }
+        vec3 origin, normal;
+        location(index, bit, origin, normal);
+        direct += sunlight(origin, normal);
     }
-    return vec3(direct / float(count)) + indirect / float(max(total, 1u));
+    if (params.max_bounces == 0u) return vec3(direct / float(count));
+
+    // Every batch gives every valid UV2 site the same number of paths. Its
+    // mean is one independent per-texel estimate, with a fresh Sobol scramble
+    // for each batch. Welford's M2 therefore measures between-batch variance
+    // instead of incorrectly treating low-discrepancy rays as independent.
+    uint max_rounds = max(1u, params.sample_count / count);
+    uint min_rounds = max(1u, (params.min_samples + count - 1u) / count);
+    uint batch_rounds = min(max_rounds, max(1u, (min_rounds + 3u) / 4u));
+    uint max_batches = max(1u, max_rounds / batch_rounds);
+    uint min_batches = min(4u, max_batches);
+    vec3 mean = vec3(0.0), m2 = vec3(0.0);
+    uint batches = 0u;
+    for (uint batch = 0u; batch < max_batches; ++batch) {
+        vec3 batch_sum = vec3(0.0);
+        bits = coverage;
+        while ((bits.x | bits.y) != 0u) {
+            uint word = bits.x != 0u ? 0u : 1u;
+            uint bit = word * 32u + uint(findLSB(bits[word]));
+            bits[word] &= bits[word] - 1u;
+            vec3 origin, normal;
+            location(index, bit, origin, normal);
+            uint seed = sobol_hash(sobol_seed(gl_LaunchIDEXT.xy, bit + 1u) ^ sobol_hash(batch));
+            for (uint s = 0u; s < batch_rounds; ++s)
+                batch_sum += bounce(origin, hemisphere_ray(normal, seed, s, 1u), s, seed);
+        }
+        vec3 estimate = batch_sum / float(batch_rounds * count);
+        ++batches;
+        vec3 delta = estimate - mean;
+        mean += delta / float(batches);
+        m2 += delta * (estimate - mean);
+        if (batches < max(2u, min_batches) || params.relative_error <= 0.0) continue;
+        // Frostbite GDC 2018, pp. 87-92: 95% confidence bound from the
+        // running variance. Check each color channel, with an absolute floor
+        // so a dark channel cannot force an infinite sample budget.
+        vec3 standard_error = sqrt(max(m2, vec3(0.0)) / float((batches - 1u) * batches));
+        vec3 threshold = (max(mean, vec3(0.0)) * params.relative_error + vec3(0.0005)) / 1.96;
+        if (all(lessThan(standard_error, threshold))) break;
+    }
+    sample_counts[index] = batches * batch_rounds * count;
+    return vec3(direct / float(count)) + mean;
 }
 
 void main() {

@@ -15,7 +15,7 @@ REFERENCE_SPP = 512  # Four times the GPU paths per pixel; reduce reference nois
 path = Path(sys.argv[1])
 with path.open("rb") as f:
     width, height, vertices_bytes, tris_bytes, material_bytes, depth_count, texture_count = np.fromfile(f, "<u4", 7)
-    assert depth_count == 3
+    assert depth_count == 6
     vertices = np.fromfile(f, "<f4", vertices_bytes // 4).reshape(-1, 4, 4)
     tris = np.fromfile(f, "<u4", tris_bytes // 4).reshape(-1, 4)
     materials = np.fromfile(f, "<f4", material_bytes // 4).reshape(-1, 20)
@@ -114,12 +114,13 @@ for depth in range(int(depth_count)):
     gpu_mean = actual[depth].mean()
     reference_mean = reference.mean()
     if depth > 0:
-        assert gpu_mean > previous_gpu_mean + 0.0001
-        assert reference_mean > previous_reference_mean + 0.0001
+        assert gpu_mean > previous_gpu_mean + (0.0001 if depth <= 2 else 0.00001)
+        assert reference_mean > previous_reference_mean + (0.0001 if depth <= 2 else 0.00001)
     previous_gpu_mean = gpu_mean
     previous_reference_mean = reference_mean
     max_mae, max_rmse, max_p99 = [
-        (0.0003, 0.0008, 0.003), (0.002, 0.004, 0.012), (0.0022, 0.003, 0.016)
+        (0.0003, 0.0008, 0.003), (0.002, 0.004, 0.012), (0.0022, 0.003, 0.016),
+        (0.0023, 0.0030, 0.018), (0.0025, 0.0033, 0.019), (0.0028, 0.0036, 0.020)
     ][depth]
     assert mae < max_mae and rmse < max_rmse and p99 < max_p99
     # Interior wall rectangles avoid the silhouette and block-shadow edges.
