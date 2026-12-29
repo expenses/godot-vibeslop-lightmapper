@@ -4,8 +4,8 @@ extends RefCounted
 const SHADERS := "res://addons/lightmap/shaders/"
 static func shader_source(filename: String) -> String:
     var code := FileAccess.get_file_as_string(SHADERS + filename)
-    if code.contains('#include "shared.glsl"'):
-        code = code.replace('#include "shared.glsl"', FileAccess.get_file_as_string(SHADERS + "shared.glsl"))
+    for include in ["shared.glsl", "lighting.glsl"]:
+        code = code.replace('#include "%s"' % include, FileAccess.get_file_as_string(SHADERS + include))
     return code
 
 # PBR records refer to a single descriptor array of source textures.
@@ -112,13 +112,30 @@ func _keep(rid: RID) -> RID:
     return rid
 
 func shade(sample_vertices: PackedByteArray, sample_tris: PackedByteArray, size: Vector2i, positions: PackedVector3Array, indices: PackedByteArray) -> Dictionary:
+    return _run(sample_vertices, sample_tris, size, positions, indices, {})
+
+# Test-only camera path; uses exactly the same BLAS and PBR buffers as shade().
+func render_camera(sample_vertices: PackedByteArray, sample_tris: PackedByteArray,
+        positions: PackedVector3Array, indices: PackedByteArray, size: Vector2i,
+        eye: Vector3, target: Vector3, fov_degrees: float) -> PackedVector3Array:
+    var forward := (target - eye).normalized()
+    var right := forward.cross(Vector3.UP).normalized()
+    var up := right.cross(forward).normalized()
+    var spread := tan(deg_to_rad(fov_degrees) * 0.5)
+    var camera := {"eye": eye, "right": right * spread * float(size.x) / size.y,
+        "up": up * spread, "forward": forward}
+    var result := _run(sample_vertices, sample_tris, size, positions, indices, camera)
+    return result.get("lighting", PackedVector3Array())
+
+func _run(sample_vertices: PackedByteArray, sample_tris: PackedByteArray, size: Vector2i,
+        positions: PackedVector3Array, indices: PackedByteArray, camera: Dictionary) -> Dictionary:
     var rd := RenderingServer.create_local_rendering_device()
     if not rd or not rd.has_feature(RenderingDevice.SUPPORTS_RAYTRACING_PIPELINE):
         push_error("Sun baking requires a RenderingDevice with ray tracing pipelines.")
         if rd:
             rd.free()
         return {}
-    var result := _trace(rd, sample_vertices, sample_tris, size, positions, indices)
+    var result := _trace(rd, sample_vertices, sample_tris, size, positions, indices, camera)
     _resources.reverse()
     for rid in _resources:
         rd.free_rid(rid)
@@ -126,9 +143,11 @@ func shade(sample_vertices: PackedByteArray, sample_tris: PackedByteArray, size:
     rd.free()
     return result
 
-func _trace(rd: RenderingDevice, sample_vertices: PackedByteArray, sample_tris: PackedByteArray, size: Vector2i, positions: PackedVector3Array, indices: PackedByteArray) -> Dictionary:
+func _trace(rd: RenderingDevice, sample_vertices: PackedByteArray, sample_tris: PackedByteArray,
+        size: Vector2i, positions: PackedVector3Array, indices: PackedByteArray, camera: Dictionary) -> Dictionary:
+    var camera_mode := not camera.is_empty()
     var source := RDShaderSource.new()
-    source.source_raygen = shader_source("sun.rgen").replace("TEXTURE_COUNT", str(maxi(1, textures.size())))
+    source.source_raygen = shader_source("camera.rgen" if camera_mode else "sun.rgen").replace("TEXTURE_COUNT", str(maxi(1, textures.size())))
     source.source_closest_hit = FileAccess.get_file_as_string(SHADERS + "sun.rchit")
     source.source_miss = FileAccess.get_file_as_string(SHADERS + "sun.rmiss")
     var spirv := rd.shader_compile_spirv_from_source(source)
@@ -165,25 +184,29 @@ func _trace(rd: RenderingDevice, sample_vertices: PackedByteArray, sample_tris: 
     if rd.blas_build(instance.blas) != OK or rd.tlas_build(tlas, [instance]) != OK:
         return {}
     var pixel_count := size.x * size.y
-    var inputs := _keep(rd.storage_buffer_create(pixel_count * 8))
+    var inputs := _keep(rd.storage_buffer_create(8 if camera_mode else pixel_count * 8))
     var output := _keep(rd.storage_buffer_create(pixel_count * 12))
     var surface := _keep(rd.storage_buffer_create(maxi(80, material_data.size()), material_data))
-    var locations := _keep(rd.storage_buffer_create(pixel_count * 64 * 4))
+    var locations := _keep(rd.storage_buffer_create(4 if camera_mode else pixel_count * 64 * 4))
     var vertex_buffer := _keep(rd.storage_buffer_create(maxi(64, sample_vertices.size()), sample_vertices))
     var tri_buffer := _keep(rd.storage_buffer_create(maxi(16, sample_tris.size()), sample_tris))
-    rd.buffer_clear(inputs, 0, pixel_count * 8)
-    rd.buffer_clear(locations, 0, pixel_count * 64 * 4)
-    if not _coverage(rd, vertex_buffer, tri_buffer, inputs, locations, size, sample_tris.size() / 16):
-        return {}
+    if not camera_mode:
+        rd.buffer_clear(inputs, 0, pixel_count * 8)
+        rd.buffer_clear(locations, 0, pixel_count * 64 * 4)
+        if not _coverage(rd, vertex_buffer, tri_buffer, inputs, locations, size, sample_tris.size() / 16):
+            return {}
     var bindings: Array[RDUniform] = []
-    for rid: RID in [tlas, inputs, output, surface, locations, vertex_buffer, tri_buffer]:
+    var buffer_bindings := {0: tlas, 2: output, 3: surface, 5: vertex_buffer, 6: tri_buffer} if camera_mode else \
+        {0: tlas, 1: inputs, 2: output, 3: surface, 4: locations, 5: vertex_buffer, 6: tri_buffer}
+    for binding: int in buffer_bindings:
+        var rid: RID = buffer_bindings[binding]
         var u := RDUniform.new()
-        u.binding = bindings.size()
+        u.binding = binding
         u.uniform_type = RenderingDevice.UNIFORM_TYPE_ACCELERATION_STRUCTURE if rid == tlas else RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER
         u.add_id(rid)
         bindings.append(u)
     var image_uniform := RDUniform.new()
-    image_uniform.binding = bindings.size()
+    image_uniform.binding = 7
     image_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
     var entries := textures.duplicate()
     if entries.is_empty():
@@ -210,9 +233,16 @@ func _trace(rd: RenderingDevice, sample_vertices: PackedByteArray, sample_tris: 
     var uniforms := _keep(rd.uniform_set_create(bindings, shader, 0))
     if not uniforms.is_valid():
         return {}
-    # std430: Sun.direction at 0, Sun.irradiance at 16; counts at 32 and 36.
-    var params := PackedFloat32Array([direction.x, direction.y, direction.z, 0,
-        irradiance.x, irradiance.y, irradiance.z, 0, 0, 0]).to_byte_array()
+    # std430: Sun at 0; counts at 32 and 36; camera vectors at 48, 64, 80, 96.
+    var values := PackedFloat32Array([direction.x, direction.y, direction.z, 0,
+        irradiance.x, irradiance.y, irradiance.z, 0, 0, 0, 0, 0])
+    if camera_mode:
+        for name in ["eye", "right", "up", "forward"]:
+            var v: Vector3 = camera[name]
+            values.append_array(PackedFloat32Array([v.x, v.y, v.z, 0]))
+    else:
+        values.resize(28)
+    var params := values.to_byte_array()
     params.encode_u32(32, sample_count)
     params.encode_u32(36, indices.size() / 12)
     var list := rd.raytracing_list_begin()
@@ -223,9 +253,11 @@ func _trace(rd: RenderingDevice, sample_vertices: PackedByteArray, sample_tris: 
     rd.raytracing_list_end()
     rd.submit()
     rd.sync()
-    return {"lighting": rd.buffer_get_data(output).to_vector3_array(),
-        "location_bitmasks": rd.buffer_get_data(inputs).to_int64_array(),
-        "triangle_indices": rd.buffer_get_data(locations).to_int32_array()}
+    var result := {"lighting": rd.buffer_get_data(output).to_vector3_array()}
+    if not camera_mode:
+        result["location_bitmasks"] = rd.buffer_get_data(inputs).to_int64_array()
+        result["triangle_indices"] = rd.buffer_get_data(locations).to_int32_array()
+    return result
 
 func _coverage(rd: RenderingDevice, geometry: RID, tris: RID, masks: RID, indices: RID, size: Vector2i, count: int) -> bool:
     var source := RDShaderSource.new()

@@ -38,4 +38,4 @@ castle:
     cp -r addons build/tests/castle-project/
     cp tests/sun.gd build/tests/castle-project/tests/
     godot --path build/tests/castle-project --headless --import --quit
-    {{godot}} --path build/tests/castle-project --minimized -s tests/sun.gd -- "{{justfile_directory()}}/build/tests/castle" res://node_3d.tscn
+    {{godot}} --path build/tests/castle-project --minimized -s tests/sun.gd -- "{{justfile_directory()}}/build/tests/castle" res://export.glb

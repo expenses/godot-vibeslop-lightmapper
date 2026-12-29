@@ -2,8 +2,6 @@ extends SceneTree
 
 const SceneBake = preload("res://addons/lightmap/scene_bake.gd")
 var scene_bake := SceneBake.new()
-var baker := scene_bake.sun
-var output_dir: String
 
 func _initialize() -> void:
     run.call_deferred()
@@ -56,59 +54,44 @@ func fixture() -> Node3D:
 
 func run() -> void:
     var args := OS.get_cmdline_user_args()
-    output_dir = args[0]
+    var output_dir: String = args[0]
     DirAccess.make_dir_recursive_absolute(output_dir)
-    var scene: Node = load(args[1]).instantiate() if args.size() > 1 else fixture()
-    root.add_child(scene)
-    # The direct-visibility reference evaluates geometry normals, not normal maps.
+    var scene: Node3D = fixture() if args.size() == 1 else Node3D.new()
     if args.size() > 1:
-        for node in scene.find_children("*", "MeshInstance3D", true, false):
-            for surface in node.mesh.get_surface_count():
-                var mat := node.get_active_material(surface) as BaseMaterial3D
-                if mat and mat.normal_enabled:
-                    var flat := mat.duplicate() as BaseMaterial3D
-                    flat.normal_enabled = false
-                    node.set_surface_override_material(surface, flat)
-    baker.sample_count = 0 # Direct visibility regression, independent of indirect sampling.
-    var result := scene_bake.bake(scene, capture)
-    if args.size() == 1 and scene_bake.tiles.size() != 5:
-        quit(1)
-        return
+        scene.add_child(load(args[1]).instantiate())
+        var sun := DirectionalLight3D.new()
+        sun.quaternion = Quaternion(Vector3.BACK, Vector3(-0.49, 0.834, -0.252).normalized())
+        sun.light_energy = 10.0
+        scene.add_child(sun)
+    root.add_child(scene)
+    scene_bake.sun.sample_count = 0 # Exercise sun visibility without bounce noise.
+    var result := scene_bake.bake(scene)
     if result.is_empty() or result.image.save_exr(output_dir.path_join("sun.exr")) != OK:
         quit(1)
         return
-    print(result)
+    if args.size() == 1:
+        if scene_bake.tiles.size() != 5:
+            quit(1)
+            return
+        var floor: Rect2i = scene_bake.tiles[0].rect
+        var shadow: Color = result.image.get_pixelv(floor.position + floor.size / 2)
+        var lit: Color = result.image.get_pixelv(floor.position + Vector2i(4, 4))
+        if lit.r < 0.1 or shadow.r > 0.25 * lit.r:
+            push_error("Expected a direct sun shadow on the floor: shadow %s, lit %s" % [shadow, lit])
+            quit(1)
+            return
+    else:
+        var lit_samples := 0
+        var shadow_samples := 0
+        for y in range(0, result.image.get_height(), 8):
+            for x in range(0, result.image.get_width(), 8):
+                if result.image.get_pixel(x, y).r > 0.1:
+                    lit_samples += 1
+                else:
+                    shadow_samples += 1
+        if scene_bake.tiles.is_empty() or lit_samples == 0 or shadow_samples == 0:
+            push_error("Expected both sunlight and shadows on castle geometry.")
+            quit(1)
+            return
+    print("Sun bake passed: ", scene_bake.tiles.size(), " meshes; ", result.image.get_size(), " atlas")
     quit()
-
-func capture(vertices: PackedByteArray, tris: PackedByteArray, size: Vector2i, positions: PackedVector3Array, indices: PackedByteArray) -> Dictionary:
-    var traced := baker.shade(vertices, tris, size, positions, indices)
-    if traced.is_empty():
-        return {}
-    var raw: PackedVector3Array = traced.lighting
-    var faces := PackedVector3Array()
-    for i in indices.size() / 4:
-        faces.append(positions[indices.decode_u32(i * 4)])
-    var file := FileAccess.open(output_dir.path_join("sun.bin"), FileAccess.WRITE)
-    var fixture_scene := OS.get_cmdline_user_args().size() == 1
-    file.store_32(int(fixture_scene))
-    if fixture_scene:
-        for i in [0, 2]:
-            var rect: Rect2i = scene_bake.tiles[i].rect
-            file.store_32(rect.position.x)
-            file.store_32(rect.position.y)
-    file.store_32(faces.size())
-    file.store_32(size.x)
-    file.store_32(size.y)
-    file.store_buffer(PackedFloat32Array([baker.direction.x, baker.direction.y, baker.direction.z,
-        baker.irradiance.x, baker.irradiance.y, baker.irradiance.z]).to_byte_array())
-    file.store_buffer(faces.to_byte_array())
-    var masks: PackedInt64Array = traced.location_bitmasks
-    var ids: PackedInt32Array = traced.triangle_indices
-    file.store_32(vertices.size())
-    file.store_32(tris.size())
-    file.store_buffer(masks.to_byte_array())
-    file.store_buffer(ids.to_byte_array())
-    file.store_buffer(vertices)
-    file.store_buffer(tris)
-    file.store_buffer(raw.to_byte_array())
-    return traced
