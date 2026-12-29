@@ -21,7 +21,8 @@ func bake(root: Node, capture := Callable()) -> Dictionary:
         push_error("Sun baking requires exactly one visible DirectionalLight3D.")
         return {}
     light = lights[0]
-    sun.configure(light)
+    if not sun.configure(light):
+        return {}
     var nodes := root.find_children("*", "Node3D", true, false)
     if root is Node3D:
         nodes.push_front(root)

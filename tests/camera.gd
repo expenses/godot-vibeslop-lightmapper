@@ -10,6 +10,7 @@ const CAMERA_SAMPLES := 128
 var baker := SceneBake.new()
 var output_path: String
 var lambert_mode := false
+var environment_mode := false
 
 func _initialize() -> void:
     run.call_deferred()
@@ -59,6 +60,9 @@ func run() -> void:
     var args := OS.get_cmdline_user_args()
     output_path = args[0]
     lambert_mode = args.size() > 1 and args[1] == "lambert"
+    environment_mode = args.size() > 1 and args[1].begins_with("environment")
+    if environment_mode:
+        baker.sun.environment_path = "res://qwantani_4k.exr"
     var scene := Node3D.new()
     root.add_child(scene)
     # Cornell-style box with an open front and top for the directional sun.
@@ -71,6 +75,8 @@ func run() -> void:
     box(scene, "Tall block", Vector3(0.7, 1.8, 0.7), Vector3(0.7, 0.9, -1.0), white)
     var sun := DirectionalLight3D.new()
     sun.quaternion = Quaternion(Vector3.BACK, SUN_DIRECTION.normalized())
+    if environment_mode and args[1] == "environment":
+        sun.light_energy = 0.0 # Compare the EXR alone to Mitsuba's built-in envmap emitter.
     scene.add_child(sun)
     if baker.bake(scene, capture).is_empty():
         quit(1)
@@ -80,20 +86,21 @@ func run() -> void:
 
 func capture(vertices: PackedByteArray, tris: PackedByteArray, size: Vector2i,
         positions: PackedVector3Array, indices: PackedByteArray) -> Dictionary:
-    baker.sun.sample_count = CAMERA_SAMPLES
+    baker.sun.sample_count = 256 if environment_mode else CAMERA_SAMPLES
+    var resolution := Vector2i(320, 180) if environment_mode else SIZE
     var frames: Array[PackedVector3Array] = []
     for depth in 6:
         baker.sun.max_bounces = depth
-        var pixels := baker.sun.render_camera(vertices, tris, positions, indices, SIZE, EYE, TARGET, FOV)
-        if pixels.size() != SIZE.x * SIZE.y:
+        var pixels := baker.sun.render_camera(vertices, tris, positions, indices, resolution, EYE, TARGET, FOV)
+        if pixels.size() != resolution.x * resolution.y:
             return {}
         frames.append(pixels)
-        Image.create_from_data(SIZE.x, SIZE.y, false, Image.FORMAT_RGBF, pixels.to_byte_array()).save_exr(
+        Image.create_from_data(resolution.x, resolution.y, false, Image.FORMAT_RGBF, pixels.to_byte_array()).save_exr(
             output_path.get_basename() + "_%d_godot.exr" % depth)
     var records := baker.sun.material_data
     var file := FileAccess.open(output_path, FileAccess.WRITE)
-    file.store_32(SIZE.x)
-    file.store_32(SIZE.y)
+    file.store_32(resolution.x)
+    file.store_32(resolution.y)
     file.store_32(vertices.size())
     file.store_32(tris.size())
     file.store_32(records.size())
@@ -111,8 +118,22 @@ func capture(vertices: PackedByteArray, tris: PackedByteArray, size: Vector2i,
     file.store_buffer(PackedFloat32Array([EYE.x, EYE.y, EYE.z, TARGET.x, TARGET.y, TARGET.z,
         FOV, baker.sun.direction.x, baker.sun.direction.y, baker.sun.direction.z,
         baker.sun.irradiance.x, baker.sun.irradiance.y, baker.sun.irradiance.z]).to_byte_array())
+    file.store_32(int(environment_mode))
     for pixels in frames:
         file.store_buffer(pixels.to_byte_array())
+
+    if environment_mode:
+        baker.sun.max_bounces = 0
+        baker.sun.sample_count = 64
+        var env_bake := baker.sun.shade(vertices, tris, size, positions, indices)
+        if env_bake.is_empty():
+            return {}
+        var lit := 0
+        for value: Vector3 in env_bake.lighting:
+            if value.length() > 0.01:
+                lit += 1
+        assert(lit > 0, "Environment light must reach the baked receiver")
+        return env_bake
 
     # The same depth setting must change the baked irradiance, not just the
     # diagnostic camera. All contributions are nonnegative in this scene.

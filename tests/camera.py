@@ -2,7 +2,7 @@
 # requires-python = ">=3.11,<3.14"
 # dependencies = ["mitsuba==3.10.0", "numpy"]
 # ///
-"""Compare 0, 1 and 2-bounce HDR camera renders against independent Mitsuba paths."""
+"""Compare 0–5-bounce HDR camera renders against independent Mitsuba paths."""
 from pathlib import Path
 import sys
 
@@ -25,6 +25,7 @@ with path.open("rb") as f:
         pixels = np.fromfile(f, "u1", int(tex_width) * int(tex_height) * 4).reshape(int(tex_height), int(tex_width), 4)
         source_images.append((pixels, int(flags)))
     camera = np.fromfile(f, "<f4", 13)
+    environment_mode = bool(np.fromfile(f, "<u4", 1)[0])
     actual = np.fromfile(f, "<f4").reshape(int(depth_count), int(height), int(width), 3)
 
 eye, target = camera[:3].tolist(), camera[3:6].tolist()
@@ -43,6 +44,10 @@ scene_spec = {
         "sampler": {"type": "independent", "sample_count": REFERENCE_SPP},
     },
 }
+if environment_mode:
+    scene_spec["environment"] = {
+        "type": "envmap", "filename": str(path.parent.parent.parent / "qwantani_4k.exr")
+    }
 
 # Use the uploaded geometry, material settings, and source images. Convert
 # sRGB before filtering as GPU texture descriptors do; Mitsuba owns the rays.
@@ -118,7 +123,7 @@ for depth in range(int(depth_count)):
         assert reference_mean > previous_reference_mean + (0.0001 if depth <= 2 else 0.00001)
     previous_gpu_mean = gpu_mean
     previous_reference_mean = reference_mean
-    max_mae, max_rmse, max_p99 = [
+    max_mae, max_rmse, max_p99 = (0.022, 0.028, 0.12) if environment_mode else [
         (0.0003, 0.0008, 0.003), (0.002, 0.004, 0.012), (0.0022, 0.003, 0.016),
         (0.0023, 0.0030, 0.018), (0.0025, 0.0033, 0.019), (0.0028, 0.0036, 0.020)
     ][depth]
@@ -131,6 +136,9 @@ for depth in range(int(depth_count)):
         "textured_back_wall": (slice(210, 275), slice(530, 650)),
         "normal_mapped_block": (slice(320, 425), slice(705, 760)),
     }.items():
+        if environment_mode:
+            sy, sx = region
+            region = (slice(sy.start // 4, sy.stop // 4), slice(sx.start // 4, sx.stop // 4))
         gpu_region = actual[depth][region]
         reference_region = reference[region]
         gpu_mean = gpu_region.mean(axis=(0, 1))
@@ -138,6 +146,6 @@ for depth in range(int(depth_count)):
         region_mae = np.abs(gpu_region - reference_region).mean(axis=(0, 1))
         print(f"  {name} mean RGB: Godot {gpu_mean.round(6)}, "
               f"Mitsuba {reference_mean.round(6)}; pixel MAE {region_mae.round(6)}")
-        assert np.max(np.abs(gpu_mean - reference_mean)) < 0.001
+        assert np.max(np.abs(gpu_mean - reference_mean)) < (0.01 if environment_mode else 0.001)
         if depth > 0 and name == "green_wall":
             assert gpu_mean[1] > 0.01 # Bounce light reaches the shadowed wall.

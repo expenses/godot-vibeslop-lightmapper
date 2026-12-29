@@ -21,6 +21,7 @@ func _bake() -> void:
     baker.sun.sample_count = int(ProjectSettings.get_setting("lightmap/max_samples", 512))
     baker.sun.min_samples = int(ProjectSettings.get_setting("lightmap/min_samples", 64))
     baker.sun.relative_error = float(ProjectSettings.get_setting("lightmap/relative_error", 0.05))
+    baker.sun.environment_path = str(ProjectSettings.get_setting("lightmap/environment_map", ""))
     var result := baker.bake(root)
     if result.is_empty():
         return

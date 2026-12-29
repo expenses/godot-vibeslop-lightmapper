@@ -4,6 +4,8 @@
 #include "shared.glsl"
 #include "sobol.glsl"
 #include "lighting.glsl"
+#include "environment.glsl"
+#include "path.glsl"
 
 // Two 32-bit words avoid requiring shaderInt64.
 layout(set = 0, binding = 1, std430) readonly buffer Masks { uvec2 location_bitmasks[]; };
@@ -26,7 +28,7 @@ vec3 integrate(uint index) {
     sample_counts[index] = 0u;
     if (count == 0u) return vec3(0.0);
 
-    float direct = 0.0;
+    vec3 direct = vec3(0.0);
     uvec2 bits = coverage;
     while ((bits.x | bits.y) != 0u) {
         uint word = bits.x != 0u ? 0u : 1u;
@@ -34,9 +36,9 @@ vec3 integrate(uint index) {
         bits[word] &= bits[word] - 1u;
         vec3 origin, normal;
         location(index, bit, origin, normal);
-        direct += sunlight(origin, normal);
+        direct += params.sun.irradiance * sunlight(origin, normal);
     }
-    if (params.max_bounces == 0u) return vec3(direct / float(count));
+    if (params.max_bounces == 0u && !has_environment()) return direct / float(count);
 
     // Every batch gives every valid UV2 site the same number of paths. Its
     // mean is one independent per-texel estimate, with a fresh Sobol scramble
@@ -59,8 +61,11 @@ vec3 integrate(uint index) {
             vec3 origin, normal;
             location(index, bit, origin, normal);
             uint seed = sobol_hash(sobol_seed(gl_LaunchIDEXT.xy, bit + 1u) ^ sobol_hash(batch));
-            for (uint s = 0u; s < batch_rounds; ++s)
-                batch_sum += bounce(origin, hemisphere_ray(normal, seed, s, 1u), s, seed);
+            for (uint s = 0u; s < batch_rounds; ++s) {
+                batch_sum += environment_receiver(origin, normal, s, seed, params.max_bounces > 0u);
+                if (params.max_bounces > 0u)
+                    batch_sum += PI * bounce(origin, hemisphere_ray(normal, seed, s, 1u), normal, s, seed);
+            }
         }
         vec3 estimate = batch_sum / float(batch_rounds * count);
         ++batches;
@@ -76,12 +81,12 @@ vec3 integrate(uint index) {
         if (all(lessThan(standard_error, threshold))) break;
     }
     sample_counts[index] = batches * batch_rounds * count;
-    return vec3(direct / float(count)) + mean;
+    return direct / float(count) + mean;
 }
 
 void main() {
     uint i = gl_LaunchIDEXT.y * gl_LaunchSizeEXT.x + gl_LaunchIDEXT.x;
     vec3 lighting = integrate(i);
     // Receiver albedo is applied by Godot at display time, not baked here.
-    for (uint k = 0; k < 3; ++k) output_data[3*i+k] = params.sun.irradiance[k] * lighting[k];
+    for (uint k = 0; k < 3; ++k) output_data[3*i+k] = lighting[k];
 }

@@ -16,7 +16,9 @@ layout(set = 0, binding = 6, std430) readonly buffer Tris { uvec4 tris[]; };
 layout(set = 0, binding = 7) uniform sampler2D images[TEXTURE_COUNT];
 struct Sun {
     vec3 direction;
+    uint environment_width;
     vec3 irradiance;
+    uint environment_height;
 };
 layout(push_constant, std430) uniform Params {
     Sun sun;
@@ -184,13 +186,13 @@ SurfaceHit trace_surface(vec3 origin, vec3 ray) {
     return surface;
 }
 
-// pi times the BRDF response to visible direct sunlight, at any path vertex.
+// Reflected direct-sun radiance at any path vertex.
 vec3 sun_response(SurfaceHit surface, vec3 view) {
     float nl = sunlight(surface.origin, surface.normal);
     if (nl <= 0.0) return vec3(0.0);
-    return nl * reflection(params.sun.direction, surface.base, surface.metal, surface.rough,
-                           surface.specular_strength, surface.diffuse_mode, surface.specular_mode,
-                           surface.normal, view, nl);
+    return params.sun.irradiance * nl * reflection(params.sun.direction, surface.base, surface.metal, surface.rough,
+                                                  surface.specular_strength, surface.diffuse_mode, surface.specular_mode,
+                                                  surface.normal, view, nl) / PI;
 }
 
 vec3 cosine_direction(vec3 n, vec2 uv) {
@@ -203,35 +205,4 @@ vec3 cosine_direction(vec3 n, vec2 uv) {
 // Dimension set 0 is camera jitter, 1 the first bounce, and 2+ later bounces.
 vec3 hemisphere_ray(vec3 n, uint seed, uint sample_index, uint dimension_set) {
     return cosine_direction(n, sobol_2d(sample_index, dimension_set, seed));
-}
-
-// Unit-sun response along a path with exactly one ray per bounce. For one
-// bounce this is the former bounce() estimator; further bounces multiply
-// pi * BRDF at each additional cosine-weighted direction.
-vec3 bounce(vec3 origin, vec3 ray, uint sample_index, uint seed) {
-    vec3 response = vec3(0.0);
-    vec3 throughput = vec3(1.0);
-    for (uint depth = 0u; depth < params.max_bounces; ++depth) {
-        SurfaceHit surface = trace_surface(origin, ray);
-        if (!surface.valid) break;
-        response += throughput * sun_response(surface, -ray);
-        if (depth + 1u == params.max_bounces) break;
-        vec3 next_ray = hemisphere_ray(surface.normal, seed, sample_index, depth + 2u);
-        float cosine = max(0.0, dot(surface.normal, next_ray));
-        throughput *= reflection(next_ray, surface.base, surface.metal, surface.rough,
-                                 surface.specular_strength, surface.diffuse_mode, surface.specular_mode,
-                                 surface.normal, -ray, cosine);
-        // After two secondary hits, terminate low-throughput paths. Dividing
-        // survivors by their probability preserves the expected radiance.
-        if (depth >= 1u) {
-            float energy = max(throughput.r, max(throughput.g, throughput.b));
-            if (energy == 0.0) break;
-            float survival = clamp(energy, 0.1, 1.0);
-            if (sobol_2d(sample_index, depth + 8u, seed).x >= survival) break;
-            throughput /= survival;
-        }
-        origin = surface.origin;
-        ray = next_ray;
-    }
-    return response;
 }

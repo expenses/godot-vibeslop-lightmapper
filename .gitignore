@@ -5,3 +5,4 @@
 /src/*.os
 /result
 __pycache__/
+/references

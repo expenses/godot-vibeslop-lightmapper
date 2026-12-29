@@ -4,7 +4,7 @@ extends RefCounted
 const SHADERS := "res://addons/lightmap/shaders/"
 static func shader_source(filename: String) -> String:
     var code := FileAccess.get_file_as_string(SHADERS + filename)
-    for include in ["shared.glsl", "sobol.glsl", "lighting.glsl"]:
+    for include in ["shared.glsl", "sobol.glsl", "lighting.glsl", "environment.glsl", "path.glsl"]:
         code = code.replace('#include "%s"' % include, FileAccess.get_file_as_string(SHADERS + include))
     return code
 
@@ -18,15 +18,36 @@ var sample_count := 512 # Maximum indirect rays per texel.
 var min_samples := 64
 var relative_error := 0.05 # 95% confidence half-width relative to mean.
 var max_bounces := 1
+var environment_path := "" # Linear HDR equirectangular EXR, empty for sun-only bakes.
+var environment_image: Image
+var environment_alias := PackedByteArray()
 var _resources: Array[RID] = []
 
-func configure(sun: DirectionalLight3D) -> void:
+func configure(sun: DirectionalLight3D) -> bool:
     direction = sun.global_basis.z.normalized()
     var color := sun.light_color.srgb_to_linear() * sun.light_energy
     irradiance = Vector3(color.r, color.g, color.b)
     material_data.clear()
     textures.clear()
     _material_cache.clear()
+    environment_image = null
+    environment_alias.clear()
+    if environment_path.is_empty():
+        return true
+    if environment_path.get_extension().to_lower() != "exr":
+        push_error("Environment must be a linear HDR EXR: " + environment_path)
+        return false
+    var image := Image.load_from_file(environment_path)
+    if image == null or image.is_empty() or image.is_compressed():
+        push_error("Could not load environment EXR: " + environment_path)
+        return false
+    image.convert(Image.FORMAT_RGBAF)
+    image.clear_mipmaps()
+    environment_alias = SunAtlasBaker.environment_alias(image)
+    if environment_alias.is_empty():
+        return false
+    environment_image = image
+    return true
 
 func _texture_slot(texture: Texture2D, srgb: bool, mat: BaseMaterial3D, label: String) -> int:
     if texture == null:
@@ -203,6 +224,7 @@ func _trace(rd: RenderingDevice, sample_vertices: PackedByteArray, sample_tris: 
     var inputs := _keep(rd.storage_buffer_create(8 if camera_mode else pixel_count * 8))
     var output := _keep(rd.storage_buffer_create(pixel_count * 12))
     var sample_counts := _keep(rd.storage_buffer_create(4 if camera_mode else pixel_count * 4))
+    var alias_buffer := _keep(rd.storage_buffer_create(maxi(12, environment_alias.size()), environment_alias))
     var surface := _keep(rd.storage_buffer_create(maxi(80, material_data.size()), material_data))
     var locations := _keep(rd.storage_buffer_create(4 if camera_mode else pixel_count * 64 * 4))
     var vertex_buffer := _keep(rd.storage_buffer_create(maxi(64, sample_vertices.size()), sample_vertices))
@@ -247,6 +269,31 @@ func _trace(rd: RenderingDevice, sample_vertices: PackedByteArray, sample_tris: 
         image_uniform.add_id(sampler)
         image_uniform.add_id(texture)
     bindings.append(image_uniform)
+    var alias_uniform := RDUniform.new()
+    alias_uniform.binding = 9
+    alias_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER
+    alias_uniform.add_id(alias_buffer)
+    bindings.append(alias_uniform)
+    var env_image := environment_image if environment_image else Image.create(1, 1, false, Image.FORMAT_RGBAF)
+    var env_format := RDTextureFormat.new()
+    env_format.texture_type = RenderingDevice.TEXTURE_TYPE_2D
+    env_format.width = env_image.get_width()
+    env_format.height = env_image.get_height()
+    env_format.format = RenderingDevice.DATA_FORMAT_R32G32B32A32_SFLOAT
+    env_format.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
+    var env_texture := _keep(rd.texture_create(env_format, RDTextureView.new(), [env_image.get_data()]))
+    var env_state := RDSamplerState.new()
+    env_state.mag_filter = RenderingDevice.SAMPLER_FILTER_LINEAR
+    env_state.min_filter = RenderingDevice.SAMPLER_FILTER_LINEAR
+    env_state.repeat_u = RenderingDevice.SAMPLER_REPEAT_MODE_REPEAT
+    env_state.repeat_v = RenderingDevice.SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE
+    var env_sampler := _keep(rd.sampler_create(env_state))
+    var env_uniform := RDUniform.new()
+    env_uniform.binding = 10
+    env_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
+    env_uniform.add_id(env_sampler)
+    env_uniform.add_id(env_texture)
+    bindings.append(env_uniform)
     var uniforms := _keep(rd.uniform_set_create(bindings, shader, 0))
     if not uniforms.is_valid():
         return {}
@@ -260,6 +307,8 @@ func _trace(rd: RenderingDevice, sample_vertices: PackedByteArray, sample_tris: 
             values.append_array(PackedFloat32Array([v.x, v.y, v.z, 0]))
     values.resize(30)
     var params := values.to_byte_array()
+    params.encode_u32(12, environment_image.get_width() if environment_image else 0)
+    params.encode_u32(28, environment_image.get_height() if environment_image else 0)
     params.encode_u32(32, sample_count)
     params.encode_u32(36, indices.size() / 12)
     params.encode_u32(40, max_bounces)

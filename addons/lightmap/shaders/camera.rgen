@@ -4,6 +4,8 @@
 #include "shared.glsl"
 #include "sobol.glsl"
 #include "lighting.glsl"
+#include "environment.glsl"
+#include "path.glsl"
 
 // Test-only camera: each jittered primary path uses the lightmap's direct
 // sunlight, material response and configured number of secondary bounces.
@@ -19,18 +21,22 @@ void main() {
         vec3 ray = normalize(params.camera_forward.xyz +
                              ndc.x * params.camera_right.xyz - ndc.y * params.camera_up.xyz);
         SurfaceHit surface = trace_surface(params.camera_eye.xyz, ray);
-        if (!surface.valid) continue;
+        if (!surface.valid) {
+            radiance += environment_radiance(ray);
+            continue;
+        }
         vec3 view = -ray;
-        vec3 lighting = sun_response(surface, view);
+        vec3 lighting = sun_response(surface, view) +
+                        environment_surface(surface, view, s, seed, 1u, params.max_bounces > 0u);
         if (params.max_bounces > 0u) {
             vec3 secondary_ray = hemisphere_ray(surface.normal, seed, s, 1u);
             float cosine = max(0.0, dot(surface.normal, secondary_ray));
             vec3 throughput = reflection(secondary_ray, surface.base, surface.metal, surface.rough,
                                          surface.specular_strength, surface.diffuse_mode, surface.specular_mode,
                                          surface.normal, view, cosine);
-            lighting += throughput * bounce(surface.origin, secondary_ray, s, seed);
+            lighting += throughput * bounce(surface.origin, secondary_ray, surface.normal, s, seed);
         }
-        radiance += params.sun.irradiance * lighting / PI;
+        radiance += lighting;
     }
     radiance /= float(samples);
     for (uint channel = 0u; channel < 3u; ++channel)

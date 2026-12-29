@@ -1,12 +1,14 @@
 #include "seams.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <godot_cpp/classes/array_mesh.hpp>
 #include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/godot.hpp>
 #include <functional>
 #include <unordered_map>
+#include <vector>
 
 namespace lightmap {
 using namespace godot;
@@ -121,6 +123,8 @@ class SunAtlasBaker : public RefCounted {
     static void _bind_methods() {
         ClassDB::bind_static_method("SunAtlasBaker", D_METHOD("bake", "tiles", "size", "shade"),
                                     &SunAtlasBaker::bake);
+        ClassDB::bind_static_method("SunAtlasBaker", D_METHOD("environment_alias", "image"),
+                                    &SunAtlasBaker::environment_alias);
     }
 
     static bool rasterize(Atlas &atlas, const Ref<Mesh> &mesh, Rect2i rect, Transform3D world, const PackedInt32Array &material_ids) {
@@ -178,6 +182,66 @@ class SunAtlasBaker : public RefCounted {
     }
 
   public:
+    // Alias probability is luminance times the exact solid angle of a
+    // lat-long pixel. inv_pdf converts its discrete probability to sr^-1.
+    static PackedByteArray environment_alias(const Ref<Image> &image) {
+        ERR_FAIL_COND_V_MSG(image.is_null() || image->get_format() != Image::FORMAT_RGBAF,
+                            PackedByteArray(), "Environment map must be a linear RGBAF image.");
+        constexpr double PI = 3.14159265358979323846;
+        const int w = image->get_width(), h = image->get_height();
+        ERR_FAIL_COND_V(w <= 0 || h <= 0, PackedByteArray());
+        const size_t n = size_t(w) * h;
+        PackedByteArray pixels = image->get_data();
+        ERR_FAIL_COND_V(size_t(pixels.size()) != n * 4 * sizeof(float), PackedByteArray());
+        struct Alias { float threshold, inv_pdf; uint32_t fallback; };
+        static_assert(sizeof(Alias) == 12);
+        std::vector<Alias> aliases(n);
+        std::vector<double> weights(n);
+        double sum = 0.0;
+        for (int y = 0; y < h; ++y) {
+            const double theta0 = PI * y / h, theta1 = PI * (y + 1) / h;
+            const double solid_angle = (std::cos(theta0) - std::cos(theta1)) * (2.0 * PI / w);
+            for (int x = 0; x < w; ++x) {
+                const size_t i = size_t(y) * w + x;
+                float rgba[4];
+                std::memcpy(rgba, pixels.ptr() + i * sizeof(rgba), sizeof(rgba));
+                for (int channel = 0; channel < 3; ++channel)
+                    ERR_FAIL_COND_V_MSG(!std::isfinite(rgba[channel]) || rgba[channel] < 0.0f,
+                                        PackedByteArray(), "Environment RGB must be finite and nonnegative.");
+                const double luminance = 0.2126 * rgba[0] + 0.7152 * rgba[1] + 0.0722 * rgba[2];
+                weights[i] = luminance * solid_angle;
+                sum += weights[i];
+            }
+        }
+        ERR_FAIL_COND_V_MSG(!std::isfinite(sum) || sum <= 0.0, PackedByteArray(),
+                            "Environment map must contain positive radiance.");
+        std::vector<uint32_t> small, large;
+        small.reserve(n);
+        large.reserve(n);
+        const double mean = sum / n;
+        for (size_t i = 0; i < n; ++i) {
+            const int y = int(i / w);
+            const double solid_angle = (std::cos(PI * y / h) - std::cos(PI * (y + 1) / h)) * (2.0 * PI / w);
+            aliases[i] = {float(weights[i] / mean),
+                          weights[i] > 0.0 ? float(solid_angle * sum / weights[i]) : 0.0f, uint32_t(i)};
+            (aliases[i].threshold < 1.0f ? small : large).push_back(uint32_t(i));
+        }
+        while (!small.empty() && !large.empty()) {
+            uint32_t s = small.back(), l = large.back();
+            small.pop_back();
+            large.pop_back();
+            aliases[s].fallback = l;
+            aliases[l].threshold += aliases[s].threshold - 1.0f;
+            (aliases[l].threshold < 1.0f ? small : large).push_back(l);
+        }
+        for (uint32_t i : small) aliases[i].threshold = 1.0f;
+        for (uint32_t i : large) aliases[i].threshold = 1.0f;
+        PackedByteArray result;
+        result.resize(n * sizeof(Alias));
+        std::memcpy(result.ptrw(), aliases.data(), result.size());
+        return result;
+    }
+
     static Dictionary bake(const Array &tiles, Vector2i size, Callable shade) {
         ERR_FAIL_COND_V(tiles.is_empty() || !shade.is_valid(), Dictionary());
         ERR_FAIL_COND_V_MSG(size.x < 1 || size.y < 1 || size.x > 8192 || size.y > 8192, Dictionary(),
