@@ -53,8 +53,12 @@ func run() -> void:
     sun.basis = Basis(Vector3(0.6, 0.8, 0), Vector3.FORWARD, Vector3(-0.8, 0.6, 0))
     sun.shadow_enabled = true
     scene.add_child(sun)
+    var matte_lambert := material(Color(0.8, 0.2, 0.05), 0.0, 1.0)
+    matte_lambert.diffuse_mode = BaseMaterial3D.DIFFUSE_LAMBERT
+    matte_lambert.specular_mode = BaseMaterial3D.SPECULAR_DISABLED
     var cases := {
         "matte": material(Color(0.8, 0.2, 0.05), 0.0, 1.0),
+        "matte_lambert": matte_lambert,
         "glossy": material(Color(0.1, 0.45, 0.7), 0.0, 0.3),
         "mixed": material(Color(0.6, 0.3, 0.1), 0.5, 0.6),
         "metal": material(Color(0.9, 0.55, 0.2), 1.0, 0.35),

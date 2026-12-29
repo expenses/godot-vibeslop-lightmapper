@@ -64,7 +64,7 @@ func run() -> void:
         sun.light_energy = 10.0
         scene.add_child(sun)
     root.add_child(scene)
-    scene_bake.sun.sample_count = 0 # Exercise sun visibility without bounce noise.
+    scene_bake.sun.max_bounces = 0 # Exercise direct sun visibility.
     var result := scene_bake.bake(scene)
     if result.is_empty() or result.image.save_exr(output_dir.path_join("sun.exr")) != OK:
         quit(1)

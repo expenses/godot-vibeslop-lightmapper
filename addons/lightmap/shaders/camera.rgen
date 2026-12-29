@@ -4,32 +4,35 @@
 #include "shared.glsl"
 #include "lighting.glsl"
 
-// Test-only perspective camera: center-of-pixel rays, direct sun and one
-// indirect bounce, using the lightmap's hit and hemisphere functions.
+// Test-only camera: each jittered primary path uses the lightmap's direct
+// sunlight, material response and configured number of secondary bounces.
 void main() {
     uvec2 pixel = gl_LaunchIDEXT.xy;
-    vec2 ndc = (vec2(pixel) + 0.5) / vec2(gl_LaunchSizeEXT.xy) * 2.0 - 1.0;
-    vec3 ray = normalize(params.camera_forward.xyz +
-                         ndc.x * params.camera_right.xyz - ndc.y * params.camera_up.xyz);
     uint index = pixel.y * gl_LaunchSizeEXT.x + pixel.x;
-    SurfaceHit surface = trace_surface(params.camera_eye.xyz, ray);
+    uint samples = max(params.sample_count, 1u);
+    vec2 camera_scramble = pixel_scramble(index + 1u);
+    vec2 bounce_scramble = pixel_scramble(index);
     vec3 radiance = vec3(0.0);
-    if (surface.valid) {
+    for (uint s = 0u; s < samples; ++s) {
+        vec2 jitter = fract(vec2(radical_inverse(s, 3u), radical_inverse(s, 5u)) + camera_scramble);
+        vec2 ndc = (vec2(pixel) + jitter) / vec2(gl_LaunchSizeEXT.xy) * 2.0 - 1.0;
+        vec3 ray = normalize(params.camera_forward.xyz +
+                             ndc.x * params.camera_right.xyz - ndc.y * params.camera_up.xyz);
+        SurfaceHit surface = trace_surface(params.camera_eye.xyz, ray);
+        if (!surface.valid) continue;
         vec3 view = -ray;
-        float nl = sunlight(surface.origin, surface.normal);
-        vec3 direct = nl > 0.0 ?
-            nl * reflection(params.sun.direction, surface.base, surface.metal, surface.rough,
-                            surface.normal, view, nl) : vec3(0.0);
-        vec3 indirect = vec3(0.0);
-        vec2 scramble = pixel_scramble(index);
-        for (uint s = 0u; s < params.sample_count; ++s) {
-            vec3 secondary_ray = hemisphere_ray(surface.normal, scramble, s, params.sample_count);
+        vec3 lighting = sun_response(surface, view);
+        if (params.max_bounces > 0u) {
+            vec3 secondary_ray = hemisphere_ray(surface.normal, bounce_scramble, s, samples);
             float cosine = max(0.0, dot(surface.normal, secondary_ray));
-            indirect += reflection(secondary_ray, surface.base, surface.metal, surface.rough,
-                                   surface.normal, view, cosine) * bounce(surface.origin, secondary_ray);
+            vec3 throughput = reflection(secondary_ray, surface.base, surface.metal, surface.rough,
+                                         surface.specular_strength, surface.diffuse_mode, surface.specular_mode,
+                                         surface.normal, view, cosine);
+            lighting += throughput * bounce(surface.origin, secondary_ray, s, index);
         }
-        radiance = params.sun.irradiance * (direct + indirect / float(max(params.sample_count, 1u))) / PI;
+        radiance += params.sun.irradiance * lighting / PI;
     }
+    radiance /= float(samples);
     for (uint channel = 0u; channel < 3u; ++channel)
         output_data[3u * index + channel] = radiance[channel];
 }

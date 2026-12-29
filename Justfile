@@ -22,7 +22,9 @@ camera:
     mkdir -p build/tests
     {{godot_test}} -s tests/camera.gd -- "{{justfile_directory()}}/build/tests/camera.bin"
     uv run --python 3.12 tests/camera.py build/tests/camera.bin
-    @echo 'Camera renders: build/tests/camera_godot.exr and build/tests/camera_mitsuba.exr'
+    {{godot_test}} -s tests/camera.gd -- "{{justfile_directory()}}/build/tests/camera_lambert.bin" lambert
+    uv run --python 3.12 tests/camera.py build/tests/camera_lambert.bin
+    @echo 'Default and Lambert camera depths 0, 1, 2: build/tests/camera*_<depth>_godot.exr and build/tests/camera*_<depth>_mitsuba.exr'
 
 sun:
     mkdir -p build/tests/sun

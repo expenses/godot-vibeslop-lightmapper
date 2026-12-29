@@ -34,8 +34,10 @@ vec3 integrate(uint index) {
         vec3 p = shadow_terminator_position(va, vb, vc, bary, geometric);
         vec3 origin = offset_ray(p, geometric);
         direct += sunlight(origin, n);
-        for (uint s = rank; s < total; s += count)
-            indirect += bounce(origin, hemisphere_ray(n, scramble, s, total));
+        if (params.max_bounces > 0u) {
+            for (uint s = rank; s < total; s += count)
+                indirect += bounce(origin, hemisphere_ray(n, scramble, s, total), s, index);
+        }
         ++rank;
     }
     return vec3(direct / float(count)) + indirect / float(max(total, 1u));

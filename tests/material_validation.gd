@@ -33,5 +33,13 @@ func run() -> void:
     node.mesh = unsupported_filter
     mat.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS_ANISOTROPIC
     assert(SceneBake.new().bake(scene).is_empty(), "Unsupported texture filtering must fail")
+    mat.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR
+    mat.metallic_specular = 0.25
+    assert(not SceneBake.new().bake(scene).is_empty(), "StandardMaterial3D specular strength must be supported")
+    mat.diffuse_mode = BaseMaterial3D.DIFFUSE_TOON
+    assert(SceneBake.new().bake(scene).is_empty(), "Unsupported diffuse mode must fail")
+    mat.diffuse_mode = BaseMaterial3D.DIFFUSE_BURLEY
+    mat.specular_mode = BaseMaterial3D.SPECULAR_TOON
+    assert(SceneBake.new().bake(scene).is_empty(), "Unsupported specular mode must fail")
     print("Material validation passed")
     quit()

@@ -15,6 +15,7 @@ var _material_cache := {}
 var direction: Vector3
 var irradiance: Vector3
 var sample_count := 64
+var max_bounces := 1
 var _resources: Array[RID] = []
 
 func configure(sun: DirectionalLight3D) -> void:
@@ -61,7 +62,10 @@ func add_material(material: Material, label: String) -> int:
             mat.shading_mode != BaseMaterial3D.SHADING_MODE_PER_PIXEL or
             mat.blend_mode != BaseMaterial3D.BLEND_MODE_MIX or
             mat.uv1_triplanar or mat.uv2_triplanar or mat.vertex_color_use_as_albedo or
-            mat.albedo_texture_force_srgb or not is_equal_approx(mat.metallic_specular, 0.5)):
+            mat.albedo_texture_force_srgb or
+            mat.metallic_specular < 0.0 or mat.metallic_specular > 1.0 or
+            mat.diffuse_mode not in [BaseMaterial3D.DIFFUSE_BURLEY, BaseMaterial3D.DIFFUSE_LAMBERT] or
+            mat.specular_mode not in [BaseMaterial3D.SPECULAR_SCHLICK_GGX, BaseMaterial3D.SPECULAR_DISABLED]):
         push_error("Unsupported glTF PBR material setting on " + label)
         return -1
     if mat:
@@ -93,7 +97,8 @@ func add_material(material: Material, label: String) -> int:
         return _material_cache[key]
     var id := material_data.size() / 80
     var data := PackedFloat32Array([base.r, base.g, base.b, base.a,
-        mat.metallic if mat else 0.0, mat.roughness if mat else 1.0, mat.normal_scale if mat else 1.0, 0,
+        mat.metallic if mat else 0.0, mat.roughness if mat else 1.0,
+        mat.normal_scale if mat else 1.0, mat.metallic_specular if mat else 0.5,
         0, 0, 0, 0, scale.x, scale.y, offset.x, offset.y,
         0, 0, 0, 0]).to_byte_array()
     data.encode_u32(32, albedo)
@@ -102,6 +107,8 @@ func add_material(material: Material, label: String) -> int:
     data.encode_u32(44, normal)
     data.encode_u32(64, metal_channel)
     data.encode_u32(68, rough_channel)
+    data.encode_u32(72, mat.diffuse_mode if mat else BaseMaterial3D.DIFFUSE_BURLEY)
+    data.encode_u32(76, mat.specular_mode if mat else BaseMaterial3D.SPECULAR_SCHLICK_GGX)
     material_data.append_array(data)
     _material_cache[key] = id
     return id
@@ -129,6 +136,9 @@ func render_camera(sample_vertices: PackedByteArray, sample_tris: PackedByteArra
 
 func _run(sample_vertices: PackedByteArray, sample_tris: PackedByteArray, size: Vector2i,
         positions: PackedVector3Array, indices: PackedByteArray, camera: Dictionary) -> Dictionary:
+    if max_bounces < 0:
+        push_error("max_bounces must be nonnegative.")
+        return {}
     var rd := RenderingServer.create_local_rendering_device()
     if not rd or not rd.has_feature(RenderingDevice.SUPPORTS_RAYTRACING_PIPELINE):
         push_error("Sun baking requires a RenderingDevice with ray tracing pipelines.")
@@ -233,18 +243,19 @@ func _trace(rd: RenderingDevice, sample_vertices: PackedByteArray, sample_tris: 
     var uniforms := _keep(rd.uniform_set_create(bindings, shader, 0))
     if not uniforms.is_valid():
         return {}
-    # std430: Sun at 0; counts at 32 and 36; camera vectors at 48, 64, 80, 96.
+    # std430: Sun at 0; sample count 32, triangle count 36, bounce count 40;
+    # camera vectors at 48, 64, 80, 96.
     var values := PackedFloat32Array([direction.x, direction.y, direction.z, 0,
         irradiance.x, irradiance.y, irradiance.z, 0, 0, 0, 0, 0])
     if camera_mode:
         for name in ["eye", "right", "up", "forward"]:
             var v: Vector3 = camera[name]
             values.append_array(PackedFloat32Array([v.x, v.y, v.z, 0]))
-    else:
-        values.resize(28)
+    values.resize(28)
     var params := values.to_byte_array()
     params.encode_u32(32, sample_count)
     params.encode_u32(36, indices.size() / 12)
+    params.encode_u32(40, max_bounces)
     var list := rd.raytracing_list_begin()
     rd.raytracing_list_bind_raytracing_pipeline(list, pipeline)
     rd.raytracing_list_bind_uniform_set(list, uniforms, 0)

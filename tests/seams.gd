@@ -53,7 +53,7 @@ func test_coverage() -> void:
     assert(not result.is_empty())
 
 func _initialize() -> void:
-    tracer.sample_count = 0
+    tracer.max_bounces = 0
     tracer.direction = Vector3.BACK
     tracer.irradiance = Vector3.ONE
     test_coverage()

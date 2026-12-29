@@ -40,21 +40,27 @@ wi = si.wi
 weight = power * (4 * wi.z * ray.d.y / dr.square(si.t))
 
 
-def reflected(base, metallic, roughness, hit=si):
-    # Mitsuba's principled material has Disney diffuse, not glTF's Lambert
-    # term. Use its diffuse BSDF and GGX distribution with glTF lobe weights.
+def reflected(base, metallic, roughness, hit=si, lambert_only=False):
+    # Independent wall-area integration; material evaluation follows Godot's
+    # supported StandardMaterial3D modes rather than Mitsuba's Disney BSDF.
     wi, wo = hit.wi, hit.to_local(light.d)
     h = dr.normalize(wi + wo)
+    nl = dr.maximum(wo.z, 0)
+    nv = dr.maximum(wi.z, 1e-4)
+    lh = dr.clip(dr.dot(wo, h), 0, 1)
     diffuse = mi.load_dict({"type": "diffuse", "reflectance": {"type": "rgb", "value": base}})
-    lambert = diffuse.eval(mi.BSDFContext(), hit, wo)
-    ggx = mi.MicrofacetDistribution(mi.MicrofacetType.GGX, roughness**2)
-    g1 = ggx.smith_g1(wi, h)
-    g2 = ggx.smith_g1(wo, h)
-    smith = dr.rcp(dr.rcp(g1) + dr.rcp(g2) - 1)
-    f0 = mi.Color3f(base) * metallic + 0.04 * (1 - metallic)
-    fresnel = dr.lerp(f0, mi.Color3f(1), (1 - dr.dot(wi, h))**5)
-    specular = fresnel * ggx.eval(h) * smith / (4 * wi.z)
-    return (1 - metallic) * (1 - fresnel) * lambert + specular
+    lambert = diffuse.eval(mi.BSDFContext(), hit, wo) * (1 - metallic)
+    if lambert_only:
+        return lambert
+    fd90_minus_1 = 2 * lh * lh * roughness - 0.5
+    burley = (1 + fd90_minus_1 * (1 - nv)**5) * (1 + fd90_minus_1 * (1 - nl)**5)
+    alpha = max(roughness, 0.045)**2
+    ggx = mi.MicrofacetDistribution(mi.MicrofacetType.GGX, alpha)
+    visibility = 0.5 / dr.maximum(dr.lerp(2 * nl * nv, nl + nv, alpha), 1e-8)
+    f0 = mi.Color3f(base) * metallic + (0.16 * 0.5**2) * (1 - metallic)
+    f90 = dr.clip(dr.dot(f0, mi.Color3f(16.5)), metallic, 1)
+    fresnel = dr.lerp(f0, mi.Color3f(f90), (1 - lh)**5)
+    return lambert * burley + fresnel * ggx.eval(h) * visibility * nl
 
 
 def srgb(rgb):
@@ -63,6 +69,7 @@ def srgb(rgb):
 
 cases = {
     "matte": reflected([0.8, 0.2, 0.05], 0, 1),
+    "matte_lambert": reflected([0.8, 0.2, 0.05], 0, 1, lambert_only=True),
     "glossy": reflected([0.1, 0.45, 0.7], 0, 0.3),
     "mixed": reflected([0.6, 0.3, 0.1], 0.5, 0.6),
     "metal": reflected([0.9, 0.55, 0.2], 1, 0.35),

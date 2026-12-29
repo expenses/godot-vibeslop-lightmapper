@@ -17,6 +17,7 @@ func _bake() -> void:
         push_error("Save the scene before baking.")
         return
     var baker := SceneBake.new()
+    baker.sun.max_bounces = int(ProjectSettings.get_setting("lightmap/max_bounces", 1))
     var result := baker.bake(root)
     if result.is_empty():
         return

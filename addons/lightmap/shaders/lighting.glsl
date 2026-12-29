@@ -4,10 +4,10 @@ layout(set = 0, binding = 0) uniform accelerationStructureEXT scene;
 layout(set = 0, binding = 2, std430) writeonly buffer Lighting { float output_data[]; };
 struct PbrMaterial {
     vec4 base;
-    vec4 factors; // metallic, roughness, normal scale
+    vec4 factors; // metallic, roughness, normal scale, Godot specular strength
     uvec4 textures; // albedo, metallic, roughness, normal; 0 = no texture
     vec4 uv_transform; // UV1 scale.xy, offset.zw
-    uvec4 channels; // metallic, roughness
+    uvec4 channels; // metallic texture channel, roughness channel, diffuse mode, specular mode
 };
 layout(set = 0, binding = 3, std430) readonly buffer Materials { PbrMaterial materials[]; };
 struct SampleVertex { vec4 position; vec4 uv; vec4 normal; vec4 tangent; }; // UV1.xy, UV2.zw
@@ -22,6 +22,7 @@ layout(push_constant, std430) uniform Params {
     Sun sun;
     uint sample_count;
     uint triangle_count;
+    uint max_bounces; // Secondary surface hits; zero means direct sun only.
     // Used only by camera.rgen; keep a common descriptor and push-constant layout.
     vec4 camera_eye;
     vec4 camera_right;
@@ -31,6 +32,9 @@ layout(push_constant, std430) uniform Params {
 
 const float PI = 3.14159265359;
 const float UINT32_TO_UNIT = exp2(-32.0);
+// BaseMaterial3D DiffuseMode and SpecularMode values from Godot.
+const uint DIFFUSE_BURLEY = 0u;
+const uint SPECULAR_SCHLICK_GGX = 0u;
 
 // Independent per-texel rotations keep adjacent texels from tracing the same rays.
 vec2 pixel_scramble(uint pixel_index) {
@@ -67,22 +71,33 @@ float sunlight(vec3 origin, vec3 n) {
     return cosine;
 }
 
-// glTF metallic-roughness: diffuse + GGX, height-correlated Smith and
-// Schlick Fresnel. Return pi * BRDF to account for cosine-weighted sampling.
-vec3 reflection(vec3 incoming, vec3 base, float metal, float roughness, vec3 n, vec3 v, float nl) {
-    vec3 h = normalize(incoming + v);
+// Godot Forward+'s supported opaque StandardMaterial3D direct-light lobes:
+// Burley or Lambert diffuse and Schlick-GGX or disabled specular. Returns pi
+// times the BRDF for cosine-weighted secondary-ray sampling. Default settings
+// are Burley, GGX, and specular strength 0.5 (dielectric F0 = 0.04).
+vec3 reflection(vec3 incoming, vec3 base, float metal, float roughness, float specular_strength,
+                uint diffuse_mode, uint specular_mode, vec3 n, vec3 v, float nl) {
     float nv = clamp(dot(n, v), 0.0, 1.0);
+    vec3 diffuse = (1.0 - metal) * base;
+    vec3 h = normalize(incoming + v);
+    float lh = clamp(dot(incoming, h), 0.0, 1.0);
+    if (diffuse_mode == DIFFUSE_BURLEY) {
+        float fd90_minus_1 = 2.0 * lh * lh * roughness - 0.5;
+        diffuse *= (1.0 + fd90_minus_1 * pow(1.0 - nv, 5.0)) *
+                   (1.0 + fd90_minus_1 * pow(1.0 - nl, 5.0));
+    }
+    if (specular_mode != SPECULAR_SCHLICK_GGX) return diffuse;
+    float alpha = max(roughness, 0.045);
+    float alpha_ggx = alpha * alpha;
     float nh = clamp(dot(n, h), 0.0, 1.0);
-    float vh = clamp(dot(v, h), 0.0, 1.0);
-    float alpha = max(roughness * roughness, 0.002);
-    float a2 = alpha * alpha;
+    float a2 = alpha_ggx * alpha_ggx;
     float d = (1.0 - nh * nh) + nh * nh * a2;
     float pi_d = a2 / (d * d);
-    float g = 0.5 / (nl * sqrt(a2 + (1.0 - a2) * nv * nv) +
-                     nv * sqrt(a2 + (1.0 - a2) * nl * nl));
-    vec3 f0 = mix(vec3(0.04), base, metal);
-    vec3 f = f0 + (1.0 - f0) * pow(1.0 - vh, 5.0);
-    return (1.0 - f) * (1.0 - metal) * base + f * pi_d * g;
+    float visibility = 0.5 / max(mix(2.0 * nl * nv, nl + nv, alpha_ggx), 1e-8);
+    vec3 f0 = mix(vec3(0.16 * specular_strength * specular_strength), base, metal);
+    float f90 = clamp(dot(f0, vec3(16.5)), metal, 1.0);
+    vec3 fresnel = f0 + (f90 - f0) * pow(1.0 - lh, 5.0);
+    return diffuse + pi_d * visibility * fresnel;
 }
 
 vec4 sample_image(uint index, vec2 uv) {
@@ -131,6 +146,9 @@ struct SurfaceHit {
     vec3 base;
     float metal;
     float rough;
+    float specular_strength;
+    uint diffuse_mode;
+    uint specular_mode;
 };
 
 // The same ray hit, back-face handling, UV1 material, and origin correction
@@ -167,25 +185,77 @@ SurfaceHit trace_surface(vec3 origin, vec3 ray) {
     surface.base = base;
     surface.metal = metal;
     surface.rough = rough;
+    surface.specular_strength = mat.factors.w;
+    surface.diffuse_mode = mat.channels.z;
+    surface.specular_mode = mat.channels.w;
     surface.valid = true;
     return surface;
 }
 
-// Returns pi times the direct sun radiance for a unit-strength sun.
-vec3 bounce(vec3 origin, vec3 ray) {
-    SurfaceHit surface = trace_surface(origin, ray);
-    if (!surface.valid) return vec3(0);
+// pi times the BRDF response to visible direct sunlight, at any path vertex.
+vec3 sun_response(SurfaceHit surface, vec3 view) {
     float nl = sunlight(surface.origin, surface.normal);
-    if (nl <= 0.0) return vec3(0);
+    if (nl <= 0.0) return vec3(0.0);
     return nl * reflection(params.sun.direction, surface.base, surface.metal, surface.rough,
-                           surface.normal, -ray, nl);
+                           surface.specular_strength, surface.diffuse_mode, surface.specular_mode,
+                           surface.normal, view, nl);
 }
 
-// Shared cosine-hemisphere estimator: primary camera bounces and lightmap rays.
-vec3 hemisphere_ray(vec3 n, vec2 scramble, uint sequence_index, uint count) {
+float radical_inverse(uint index, uint base) {
+    float inverse_base = 1.0 / float(base);
+    float scale = inverse_base;
+    float value = 0.0;
+    while (index != 0u) {
+        value += float(index % base) * scale;
+        index /= base;
+        scale *= inverse_base;
+    }
+    return value;
+}
+
+vec3 cosine_direction(vec3 n, vec2 uv) {
     vec3 t = normalize(cross(abs(n.z) < 0.99 ? vec3(0, 0, 1) : vec3(1, 0, 0), n));
     vec3 b = cross(n, t);
-    float r2 = fract((float(sequence_index) + 0.5) / float(count) + scramble.y);
-    float phi = 2.0 * PI * (scramble.x + float(bitfieldReverse(sequence_index)) * UINT32_TO_UNIT);
-    return sqrt(r2) * (cos(phi) * t + sin(phi) * b) + sqrt(1.0 - r2) * n;
+    float phi = 2.0 * PI * uv.y;
+    return sqrt(uv.x) * (cos(phi) * t + sin(phi) * b) + sqrt(1.0 - uv.x) * n;
+}
+
+// Shared cosine-hemisphere estimator: first camera and lightmap bounce.
+vec3 hemisphere_ray(vec3 n, vec2 scramble, uint sequence_index, uint count) {
+    vec2 uv = fract(vec2((float(sequence_index) + 0.5) / float(count) + scramble.y,
+                         float(bitfieldReverse(sequence_index)) * UINT32_TO_UNIT + scramble.x));
+    return cosine_direction(n, uv);
+}
+
+// Later path dimensions must not reuse the first bounce's two sample dimensions.
+vec3 deeper_hemisphere_ray(vec3 n, vec2 scramble, uint sequence_index, uint depth) {
+    uint radial_base = 7u + 6u * depth;
+    uint angular_base = 11u + 6u * depth;
+    vec2 uv = fract(vec2(radical_inverse(sequence_index + 1u, radial_base) + scramble.y,
+                         radical_inverse(sequence_index + 1u, angular_base) + scramble.x));
+    return cosine_direction(n, uv);
+}
+
+// Unit-sun response along a path with exactly one ray per bounce. For one
+// bounce this is the former bounce() estimator; further bounces multiply
+// pi * BRDF at each additional cosine-weighted direction.
+vec3 bounce(vec3 origin, vec3 ray, uint sample_index, uint pixel_index) {
+    vec3 response = vec3(0.0);
+    vec3 throughput = vec3(1.0);
+    for (uint depth = 0u; depth < params.max_bounces; ++depth) {
+        SurfaceHit surface = trace_surface(origin, ray);
+        if (!surface.valid) break;
+        response += throughput * sun_response(surface, -ray);
+        if (depth + 1u == params.max_bounces) break;
+        // Different per-depth rotations avoid retracing the same directions.
+        vec2 scramble = pixel_scramble(pixel_index + depth + 2u);
+        vec3 next_ray = deeper_hemisphere_ray(surface.normal, scramble, sample_index, depth);
+        float cosine = max(0.0, dot(surface.normal, next_ray));
+        throughput *= reflection(next_ray, surface.base, surface.metal, surface.rough,
+                                 surface.specular_strength, surface.diffuse_mode, surface.specular_mode,
+                                 surface.normal, -ray, cosine);
+        origin = surface.origin;
+        ray = next_ray;
+    }
+    return response;
 }

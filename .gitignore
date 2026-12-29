@@ -4,3 +4,4 @@
 /addons/lightmap/bin/
 /src/*.os
 /result
+__pycache__/
