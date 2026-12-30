@@ -1,27 +1,40 @@
 @tool
 extends EditorPlugin
 
-const MENU := "Bake and Apply Sun Lightmap"
 const Apply = preload("res://addons/lightmap/apply.gd")
 const SceneBake = preload("res://addons/lightmap/scene_bake.gd")
+const Inspector = preload("res://addons/lightmap/inspector.gd")
+var inspector: EditorInspectorPlugin
 
 func _enter_tree() -> void:
-    add_tool_menu_item(MENU, _bake)
+    inspector = Inspector.new()
+    inspector.editor_plugin = self
+    add_inspector_plugin(inspector)
 
 func _exit_tree() -> void:
-    remove_tool_menu_item(MENU)
+    remove_inspector_plugin(inspector)
 
-func _bake() -> void:
+func bake_lightmap(gi: LightmapGI) -> void:
     var root := EditorInterface.get_edited_scene_root()
     if not root or root.scene_file_path.is_empty():
         push_error("Save the scene before baking.")
         return
+    var nodes := root.find_children("*", "LightmapGI", true, false)
+    if root is LightmapGI:
+        nodes.append(root)
+    if nodes.size() != 1 or nodes[0] != gi:
+        push_error("Bake using the single LightmapGI node in the edited scene.")
+        return
     var baker := SceneBake.new()
-    baker.sun.max_bounces = int(ProjectSettings.get_setting("lightmap/max_bounces", 1))
-    baker.sun.sample_count = int(ProjectSettings.get_setting("lightmap/max_samples", 512))
-    baker.sun.min_samples = int(ProjectSettings.get_setting("lightmap/min_samples", 64))
-    baker.sun.relative_error = float(ProjectSettings.get_setting("lightmap/relative_error", 0.05))
-    baker.sun.environment_path = str(ProjectSettings.get_setting("lightmap/environment_map", ""))
+    baker.sun.max_bounces = int(Inspector.setting(gi, "max_bounces"))
+    baker.sun.sample_count = int(Inspector.setting(gi, "max_samples"))
+    baker.sun.min_samples = int(Inspector.setting(gi, "min_samples"))
+    baker.sun.relative_error = float(Inspector.setting(gi, "relative_error"))
+    baker.sun.environment_path = str(Inspector.setting(gi, "environment_map"))
+    baker.sun.environment_color = Inspector.setting(gi, "environment_color")
+    if baker.sun.min_samples > baker.sun.sample_count:
+        push_error("Minimum rays per texel must not exceed maximum rays per texel.")
+        return
     var result := baker.bake(root)
     if result.is_empty():
         return

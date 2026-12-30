@@ -62,7 +62,11 @@ func run() -> void:
     lambert_mode = args.size() > 1 and args[1] == "lambert"
     environment_mode = args.size() > 1 and args[1].begins_with("environment")
     if environment_mode:
-        baker.sun.environment_path = "res://qwantani_4k.exr"
+        if args[1].begins_with("environment_flat"):
+            # User-facing picker colors are sRGB; the shader receives linear radiance.
+            baker.sun.environment_color = Color(0.04, 0.07, 0.10).linear_to_srgb()
+        else:
+            baker.sun.environment_path = "res://tests/fixtures/qwantani_1k.exr"
     var scene := Node3D.new()
     root.add_child(scene)
     # Cornell-style box with an open front and top for the directional sun.
@@ -77,7 +81,7 @@ func run() -> void:
     sun.quaternion = Quaternion(Vector3.BACK, SUN_DIRECTION.normalized())
     # No dummy sun in the environment-only fixture. Keep the real directional
     # light in environment_sun so the combined case is checked independently.
-    if not environment_mode or args[1] == "environment_sun":
+    if not environment_mode or args[1] in ["environment_sun", "environment_flat_sun"]:
         scene.add_child(sun)
     else:
         sun.free()
@@ -89,7 +93,7 @@ func run() -> void:
 
 func capture(vertices: PackedByteArray, tris: PackedByteArray, size: Vector2i,
         positions: PackedVector3Array, indices: PackedByteArray) -> Dictionary:
-    baker.sun.sample_count = 256 if environment_mode else CAMERA_SAMPLES
+    baker.sun.sample_count = 512 if environment_mode else CAMERA_SAMPLES
     var resolution := Vector2i(320, 180) if environment_mode else SIZE
     var frames: Array[PackedVector3Array] = []
     for depth in 6:
@@ -121,7 +125,7 @@ func capture(vertices: PackedByteArray, tris: PackedByteArray, size: Vector2i,
     file.store_buffer(PackedFloat32Array([EYE.x, EYE.y, EYE.z, TARGET.x, TARGET.y, TARGET.z,
         FOV, baker.sun.direction.x, baker.sun.direction.y, baker.sun.direction.z,
         baker.sun.irradiance.x, baker.sun.irradiance.y, baker.sun.irradiance.z]).to_byte_array())
-    file.store_32(int(environment_mode))
+    file.store_32(2 if baker.sun.environment_color != Color.BLACK else int(environment_mode))
     for pixels in frames:
         file.store_buffer(pixels.to_byte_array())
 

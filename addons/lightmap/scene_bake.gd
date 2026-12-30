@@ -17,8 +17,10 @@ func bake(root: Node, capture := Callable()) -> Dictionary:
     if root is DirectionalLight3D:
         lights.append(root)
     lights = lights.filter(func(light): return light.is_visible_in_tree())
-    if lights.size() > 1 or (lights.is_empty() and sun.environment_path.is_empty()):
-        push_error("Lightmap baking requires an environment map or exactly one visible DirectionalLight3D.")
+    var has_environment: bool = not sun.environment_path.is_empty() or sun.environment_color.r > 0.0 or \
+        sun.environment_color.g > 0.0 or sun.environment_color.b > 0.0
+    if lights.size() > 1 or (lights.is_empty() and not has_environment):
+        push_error("Lightmap baking requires an environment map, a flat environment color, or one visible DirectionalLight3D.")
         return {}
     light = lights[0] if not lights.is_empty() else null
     if not sun.configure(light):

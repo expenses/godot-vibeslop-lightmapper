@@ -11,7 +11,7 @@ import numpy as np
 
 mi.set_variant("llvm_ad_rgb")
 from godot_bsdf import GodotMaterialBSDF, GodotNormalBSDF
-REFERENCE_SPP = 512  # Four times the GPU paths per pixel; reduce reference noise.
+REFERENCE_SPP = 512  # HDR-map scenes use 1024 to resolve the bright disk.
 path = Path(sys.argv[1])
 with path.open("rb") as f:
     width, height, vertices_bytes, tris_bytes, material_bytes, depth_count, texture_count = np.fromfile(f, "<u4", 7)
@@ -25,7 +25,9 @@ with path.open("rb") as f:
         pixels = np.fromfile(f, "u1", int(tex_width) * int(tex_height) * 4).reshape(int(tex_height), int(tex_width), 4)
         source_images.append((pixels, int(flags)))
     camera = np.fromfile(f, "<f4", 13)
-    environment_mode = bool(np.fromfile(f, "<u4", 1)[0])
+    environment_kind = int(np.fromfile(f, "<u4", 1)[0])
+    environment_mode = environment_kind != 0
+    reference_spp = 1024 if environment_kind == 1 else REFERENCE_SPP
     actual = np.fromfile(f, "<f4").reshape(int(depth_count), int(height), int(width), 3)
 
 eye, target = camera[:3].tolist(), camera[3:6].tolist()
@@ -41,12 +43,16 @@ scene_spec = {
         "to_world": mi.ScalarTransform4f.look_at(origin=eye, target=target, up=[0, 1, 0]),
         "film": {"type": "hdrfilm", "width": int(width), "height": int(height),
                  "pixel_format": "rgb", "component_format": "float32", "rfilter": {"type": "box"}},
-        "sampler": {"type": "independent", "sample_count": REFERENCE_SPP},
+        "sampler": {"type": "independent", "sample_count": reference_spp},
     },
 }
-if environment_mode:
+if environment_kind == 1:
     scene_spec["environment"] = {
-        "type": "envmap", "filename": str(path.parent.parent.parent / "qwantani_4k.exr")
+        "type": "envmap", "filename": str(path.parent.parent.parent / "tests/fixtures/qwantani_1k.exr")
+    }
+elif environment_kind == 2:
+    scene_spec["environment"] = {
+        "type": "constant", "radiance": {"type": "rgb", "value": [0.04, 0.07, 0.10]}
     }
 
 # Use the uploaded geometry, material settings, and source images. Convert
@@ -96,7 +102,7 @@ previous_reference_mean = 0.0
 for depth in range(int(depth_count)):
     # Mitsuba counts the camera surface and emitter in addition to bounces.
     scene_spec["integrator"] = {"type": "path", "max_depth": depth + 2}
-    rendered = mi.render(mi.load_dict(scene_spec), spp=REFERENCE_SPP)
+    rendered = mi.render(mi.load_dict(scene_spec), spp=reference_spp)
     mi.util.write_bitmap(str(path.with_name(path.stem + f"_{depth}_mitsuba.exr")), rendered)
     reference = np.asarray(rendered, dtype=np.float32)
     assert reference.shape == actual[depth].shape
@@ -123,7 +129,8 @@ for depth in range(int(depth_count)):
         assert reference_mean > previous_reference_mean + (0.0001 if depth <= 2 else 0.00001)
     previous_gpu_mean = gpu_mean
     previous_reference_mean = reference_mean
-    max_mae, max_rmse, max_p99 = (0.022, 0.028, 0.12) if environment_mode else [
+    max_mae, max_rmse, max_p99 = (0.022, 0.028, 0.12) if environment_kind == 1 else \
+        (0.009, 0.012, 0.06) if environment_kind == 2 else [
         (0.0003, 0.0008, 0.003), (0.002, 0.004, 0.012), (0.0022, 0.003, 0.016),
         (0.0023, 0.0030, 0.018), (0.0025, 0.0033, 0.019), (0.0028, 0.0036, 0.020)
     ][depth]

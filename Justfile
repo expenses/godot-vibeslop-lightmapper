@@ -5,7 +5,7 @@ godot_test := godot + " --resolution 256x256"
 
 default: test
 
-test: seams materials adaptive indirect camera environment sun apply castle
+test: seams materials adaptive indirect camera environment inspector sun apply castle
 
 seams:
     {{godot_test}} -s tests/seams.gd
@@ -36,6 +36,13 @@ environment:
     uv run --python 3.12 tests/camera.py build/tests/environment.bin
     {{godot_test}} -s tests/camera.gd -- "{{justfile_directory()}}/build/tests/environment_sun.bin" environment_sun
     uv run --python 3.12 tests/camera.py build/tests/environment_sun.bin
+    {{godot_test}} -s tests/camera.gd -- "{{justfile_directory()}}/build/tests/environment_flat.bin" environment_flat
+    uv run --python 3.12 tests/camera.py build/tests/environment_flat.bin
+    {{godot_test}} -s tests/camera.gd -- "{{justfile_directory()}}/build/tests/environment_flat_sun.bin" environment_flat_sun
+    uv run --python 3.12 tests/camera.py build/tests/environment_flat_sun.bin
+
+inspector:
+    godot --headless --editor --audio-driver Dummy -s tests/inspector.gd
 
 sun:
     mkdir -p build/tests/sun

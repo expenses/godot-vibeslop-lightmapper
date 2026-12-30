@@ -16,5 +16,10 @@ func _initialize() -> void:
     for i in range(1, 4):
         assert(alias.decode_float(i * 12 + 4) == 0.0)
         assert(alias.decode_u32(i * 12 + 8) == 0)
+    image = Image.create(1, 1, false, Image.FORMAT_RGBAF)
+    image.fill(Color(0.04, 0.07, 0.10))
+    alias = SunAtlasBaker.environment_alias(image)
+    assert(alias.size() == 12)
+    assert(absf(alias.decode_float(4) - 4.0 * PI) < 0.00001) # Uniform sphere PDF.
     print("Environment alias solid-angle PDFs passed")
     quit()
