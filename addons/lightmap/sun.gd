@@ -24,8 +24,8 @@ var environment_alias := PackedByteArray()
 var _resources: Array[RID] = []
 
 func configure(sun: DirectionalLight3D) -> bool:
-    direction = sun.global_basis.z.normalized()
-    var color := sun.light_color.srgb_to_linear() * sun.light_energy
+    direction = sun.global_basis.z.normalized() if sun else Vector3.UP
+    var color := sun.light_color.srgb_to_linear() * sun.light_energy if sun else Color.BLACK
     irradiance = Vector3(color.r, color.g, color.b)
     material_data.clear()
     textures.clear()

@@ -79,8 +79,9 @@ static func apply(root: Node, baker, image: Image, undo: EditorUndoRedoManager) 
             undo.add_do_property(node, "mesh", tile.mesh)
             undo.add_undo_property(node, "mesh", node.mesh)
     # Static lights are skipped for lightmapped geometry, avoiding double lighting.
-    undo.add_do_property(baker.light, "light_bake_mode", Light3D.BAKE_STATIC)
-    undo.add_undo_property(baker.light, "light_bake_mode", baker.light.light_bake_mode)
+    if baker.light:
+        undo.add_do_property(baker.light, "light_bake_mode", Light3D.BAKE_STATIC)
+        undo.add_undo_property(baker.light, "light_bake_mode", baker.light.light_bake_mode)
     undo.add_do_property(gi, "light_data", data)
     undo.add_undo_property(gi, "light_data", gi.light_data)
     if create:

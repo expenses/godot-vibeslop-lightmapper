@@ -75,9 +75,12 @@ func run() -> void:
     box(scene, "Tall block", Vector3(0.7, 1.8, 0.7), Vector3(0.7, 0.9, -1.0), white)
     var sun := DirectionalLight3D.new()
     sun.quaternion = Quaternion(Vector3.BACK, SUN_DIRECTION.normalized())
-    if environment_mode and args[1] == "environment":
-        sun.light_energy = 0.0 # Compare the EXR alone to Mitsuba's built-in envmap emitter.
-    scene.add_child(sun)
+    # No dummy sun in the environment-only fixture. Keep the real directional
+    # light in environment_sun so the combined case is checked independently.
+    if not environment_mode or args[1] == "environment_sun":
+        scene.add_child(sun)
+    else:
+        sun.free()
     if baker.bake(scene, capture).is_empty():
         quit(1)
         return
@@ -133,7 +136,16 @@ func capture(vertices: PackedByteArray, tris: PackedByteArray, size: Vector2i,
             if value.length() > 0.01:
                 lit += 1
         assert(lit > 0, "Environment light must reach the baked receiver")
-        return env_bake
+        baker.sun.max_bounces = 1
+        var bounced := baker.sun.shade(vertices, tris, size, positions, indices)
+        if bounced.is_empty():
+            return {}
+        var extra := 0.0
+        for i in bounced.lighting.size():
+            if env_bake.location_bitmasks[i] != 0:
+                extra += (bounced.lighting[i] - env_bake.lighting[i]).length()
+        assert(extra > 1.0, "Environment light must contribute through the bake's bounce rays")
+        return bounced
 
     # The same depth setting must change the baked irradiance, not just the
     # diagnostic camera. All contributions are nonnegative in this scene.
