@@ -46,6 +46,7 @@ apply:
 
 # Copy the bundled fixture before importing; never mutate tests/fixtures/castle.
 castle:
+    rm -rf build/tests/castle-project
     mkdir -p build/tests/castle-project/tests build/tests/castle
     cp -r tests/fixtures/castle/. build/tests/castle-project/
     cp -r addons build/tests/castle-project/
