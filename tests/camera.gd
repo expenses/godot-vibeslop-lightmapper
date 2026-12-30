@@ -63,8 +63,8 @@ func run() -> void:
     environment_mode = args.size() > 1 and args[1].begins_with("environment")
     if environment_mode:
         if args[1].begins_with("environment_flat"):
-            # User-facing picker colors are sRGB; the shader receives linear radiance.
-            baker.sun.environment_color = Color(0.04, 0.07, 0.10).linear_to_srgb()
+            # Match native LightmapGI's custom-color value exactly.
+            baker.sun.environment_color = Color(0.04, 0.07, 0.10)
         else:
             baker.sun.environment_path = "res://tests/fixtures/qwantani_1k.exr"
     var scene := Node3D.new()

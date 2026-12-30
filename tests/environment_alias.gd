@@ -1,5 +1,7 @@
 extends SceneTree
 
+const SunBake = preload("res://addons/lightmap/sun.gd")
+
 func _initialize() -> void:
     var image := Image.create(2, 2, false, Image.FORMAT_RGBAF)
     image.fill(Color.WHITE)
@@ -21,5 +23,9 @@ func _initialize() -> void:
     alias = SunAtlasBaker.environment_alias(image)
     assert(alias.size() == 12)
     assert(absf(alias.decode_float(4) - 4.0 * PI) < 0.00001) # Uniform sphere PDF.
+    var bake := SunBake.new()
+    bake.environment_color = Color(0.319, 0.423, 0.55)
+    assert(bake.configure(null))
+    assert(bake.environment_image.get_pixel(0, 0).is_equal_approx(bake.environment_color))
     print("Environment alias solid-angle PDFs passed")
     quit()

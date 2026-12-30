@@ -19,7 +19,7 @@ var min_samples := 64
 var relative_error := 0.05 # 95% confidence half-width relative to mean.
 var max_bounces := 1
 var environment_path := "" # Linear HDR equirectangular EXR; takes precedence over the flat color.
-var environment_color := Color.BLACK # sRGB picker color; black disables environment lighting.
+var environment_color := Color.BLACK # Matches LightmapGI's custom color; black disables the environment.
 var environment_image: Image
 var environment_alias := PackedByteArray()
 var _resources: Array[RID] = []
@@ -37,7 +37,9 @@ func configure(sun: DirectionalLight3D) -> bool:
         if environment_color.r <= 0.0 and environment_color.g <= 0.0 and environment_color.b <= 0.0:
             return true
         var flat := Image.create(1, 1, false, Image.FORMAT_RGBAF)
-        flat.set_pixel(0, 0, environment_color.srgb_to_linear())
+        # Godot's native LightmapGI fills its floating-point environment image
+        # with environment_custom_color directly, without sRGB conversion.
+        flat.set_pixel(0, 0, environment_color)
         environment_alias = SunAtlasBaker.environment_alias(flat)
         if environment_alias.is_empty():
             return false
