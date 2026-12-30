@@ -16,21 +16,26 @@ layout(set = 0, binding = 6, std430) readonly buffer Tris { uvec4 tris[]; };
 layout(set = 0, binding = 7) uniform sampler2D images[TEXTURE_COUNT];
 struct Sun {
     vec3 direction;
-    uint environment_width;
     vec3 irradiance;
-    uint environment_height;
+};
+struct Camera {
+    vec4 eye;
+    vec4 right;
+    vec4 up;
+    vec4 forward;
+};
+struct Environment {
+    uint width;
+    uint height;
 };
 layout(push_constant, std430) uniform Params {
     Sun sun;
     uint sample_count;
     uint triangle_count;
-    uint max_bounces; // Secondary surface hits; zero means direct sun only (up to five).
-    // Used only by camera.rgen; keep a common descriptor and push-constant layout.
-    vec4 camera_eye;
-    vec4 camera_right;
-    vec4 camera_up;
-    vec4 camera_forward;
+    uint max_bounces; // Secondary surface hits; up to five.
     uint min_samples; // Minimum indirect rays per texel before convergence testing.
+    Camera camera;
+    Environment environment;
     float relative_error; // 95% confidence half-width as a fraction of the mean.
 } params;
 
@@ -54,7 +59,12 @@ float ray_min(vec3 origin) {
     return max(a.x, max(a.y, a.z)) * exp2(-23.0);
 }
 
+bool has_sun() {
+    return any(notEqual(params.sun.irradiance, vec3(0.0)));
+}
+
 float sunlight(vec3 origin, vec3 n) {
+    if (!has_sun()) return 0.0;
     float cosine = max(0.0, dot(n, params.sun.direction));
     if (cosine > 0.0) {
         hit.w = 0.0;
@@ -188,6 +198,7 @@ SurfaceHit trace_surface(vec3 origin, vec3 ray) {
 
 // Reflected direct-sun radiance at any path vertex.
 vec3 sun_response(SurfaceHit surface, vec3 view) {
+    if (!has_sun()) return vec3(0.0);
     float nl = sunlight(surface.origin, surface.normal);
     if (nl <= 0.0) return vec3(0.0);
     return params.sun.irradiance * nl * reflection(params.sun.direction, surface.base, surface.metal, surface.rough,

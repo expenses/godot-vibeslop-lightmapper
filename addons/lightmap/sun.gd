@@ -297,23 +297,23 @@ func _trace(rd: RenderingDevice, sample_vertices: PackedByteArray, sample_tris: 
     var uniforms := _keep(rd.uniform_set_create(bindings, shader, 0))
     if not uniforms.is_valid():
         return {}
-    # std430: Sun at 0; sample count 32, triangle count 36, bounce count 40;
-    # camera vectors at 48, 64, 80, 96; min samples at 112, error at 116.
+    # std430: Sun at 0; sample/triangle/bounce/min counts at 32/36/40/44;
+    # Camera at 48; Environment width/height at 112/116; error at 120.
     var values := PackedFloat32Array([direction.x, direction.y, direction.z, 0,
         irradiance.x, irradiance.y, irradiance.z, 0, 0, 0, 0, 0])
     if camera_mode:
         for name in ["eye", "right", "up", "forward"]:
             var v: Vector3 = camera[name]
             values.append_array(PackedFloat32Array([v.x, v.y, v.z, 0]))
-    values.resize(30)
+    values.resize(31)
     var params := values.to_byte_array()
-    params.encode_u32(12, environment_image.get_width() if environment_image else 0)
-    params.encode_u32(28, environment_image.get_height() if environment_image else 0)
     params.encode_u32(32, sample_count)
     params.encode_u32(36, indices.size() / 12)
     params.encode_u32(40, max_bounces)
-    params.encode_u32(112, min_samples)
-    params.encode_float(116, relative_error)
+    params.encode_u32(44, min_samples)
+    params.encode_u32(112, environment_image.get_width() if environment_image else 0)
+    params.encode_u32(116, environment_image.get_height() if environment_image else 0)
+    params.encode_float(120, relative_error)
     var list := rd.raytracing_list_begin()
     rd.raytracing_list_bind_raytracing_pipeline(list, pipeline)
     rd.raytracing_list_bind_uniform_set(list, uniforms, 0)

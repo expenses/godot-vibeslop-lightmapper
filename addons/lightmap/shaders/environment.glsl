@@ -5,7 +5,7 @@ layout(set = 0, binding = 9, std430) readonly buffer EnvAliases { EnvAlias alias
 layout(set = 0, binding = 10) uniform sampler2D environment_map;
 
 bool has_environment() {
-    return params.sun.environment_width != 0u;
+    return params.environment.width != 0u;
 }
 
 vec2 environment_uv(vec3 direction) {
@@ -21,9 +21,9 @@ vec3 environment_radiance(vec3 direction) {
 float environment_pdf(vec3 direction) {
     if (!has_environment()) return 0.0;
     vec2 uv = environment_uv(direction);
-    uvec2 texel = min(uvec2(uv * vec2(params.sun.environment_width, params.sun.environment_height)),
-                      uvec2(params.sun.environment_width - 1u, params.sun.environment_height - 1u));
-    float inv_pdf = aliases[texel.y * params.sun.environment_width + texel.x].inv_pdf;
+    uvec2 texel = min(uvec2(uv * vec2(params.environment.width, params.environment.height)),
+                      uvec2(params.environment.width - 1u, params.environment.height - 1u));
+    float inv_pdf = aliases[texel.y * params.environment.width + texel.x].inv_pdf;
     return inv_pdf > 0.0 ? 1.0 / inv_pdf : 0.0;
 }
 
@@ -32,26 +32,36 @@ float mis_power(float pdf, float competing_pdf) {
     return a / max(a + b, 1e-30);
 }
 
-struct EnvSample { vec3 radiance; vec3 direction; float pdf; };
-EnvSample sample_environment(uint sample_index, uint dimension_set, uint seed) {
-    vec2 selection = sobol_2d(sample_index, dimension_set, seed);
-    uint width = params.sun.environment_width, height = params.sun.environment_height;
-    uint bin = min(uint(selection.x * float(width * height)), width * height - 1u);
+struct AliasSelection { uint index; float inv_pdf; };
+AliasSelection alias_table_select(vec2 random_point) {
+    uint count = params.environment.width * params.environment.height;
+    uint bin = min(uint(random_point.x * float(count)), count - 1u);
     EnvAlias candidate = aliases[bin];
-    if (selection.y >= candidate.threshold) bin = candidate.fallback;
-    float inv_pdf = aliases[bin].inv_pdf;
-    uvec2 texel = uvec2(bin % width, bin / width);
-    vec2 jitter = sobol_2d(sample_index, dimension_set + 1u, seed);
-    float phi = 2.0 * PI * ((float(texel.x) + jitter.x) / float(width) - 0.25);
+    if (random_point.y >= candidate.threshold) bin = candidate.fallback;
+    return AliasSelection(bin, aliases[bin].inv_pdf);
+}
+
+struct EnvSample { vec3 radiance; vec3 direction; float pdf; };
+// A separate 2D point samples uniformly within the selected texel's solid
+// angle. Do not reuse alias-selection bits: at 4K they have little precision left.
+EnvSample sample_environment(AliasSelection selected, vec2 random_point) {
+    uint width = params.environment.width, height = params.environment.height;
+    uvec2 texel = uvec2(selected.index % width, selected.index / width);
+    float phi = 2.0 * PI * ((float(texel.x) + random_point.x) / float(width) - 0.25);
     float top = PI * float(texel.y) / float(height);
     float bottom = PI * float(texel.y + 1u) / float(height);
-    float cosine = mix(cos(top), cos(bottom), jitter.y);
+    float cosine = mix(cos(top), cos(bottom), random_point.y);
     float sine = sqrt(max(0.0, 1.0 - cosine * cosine));
     EnvSample result;
     result.direction = vec3(sine * cos(phi), cosine, sine * sin(phi));
     result.radiance = environment_radiance(result.direction);
-    result.pdf = inv_pdf > 0.0 ? 1.0 / inv_pdf : 0.0;
+    result.pdf = selected.inv_pdf > 0.0 ? 1.0 / selected.inv_pdf : 0.0;
     return result;
+}
+
+EnvSample sample_environment(uint sample_index, uint dimension_set, uint seed) {
+    AliasSelection selected = alias_table_select(sobol_2d(sample_index, dimension_set, seed));
+    return sample_environment(selected, sobol_2d(sample_index, dimension_set + 1u, seed));
 }
 
 bool visible_direction(vec3 origin, vec3 direction) {

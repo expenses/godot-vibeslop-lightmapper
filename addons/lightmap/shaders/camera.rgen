@@ -18,9 +18,9 @@ void main() {
     for (uint s = 0u; s < samples; ++s) {
         vec2 jitter = sobol_2d(s, 0u, seed);
         vec2 ndc = (vec2(pixel) + jitter) / vec2(gl_LaunchSizeEXT.xy) * 2.0 - 1.0;
-        vec3 ray = normalize(params.camera_forward.xyz +
-                             ndc.x * params.camera_right.xyz - ndc.y * params.camera_up.xyz);
-        SurfaceHit surface = trace_surface(params.camera_eye.xyz, ray);
+        vec3 ray = normalize(params.camera.forward.xyz +
+                             ndc.x * params.camera.right.xyz - ndc.y * params.camera.up.xyz);
+        SurfaceHit surface = trace_surface(params.camera.eye.xyz, ray);
         if (!surface.valid) {
             radiance += environment_radiance(ray);
             continue;

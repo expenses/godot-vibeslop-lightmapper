@@ -12,6 +12,14 @@ layout(set = 0, binding = 1, std430) readonly buffer Masks { uvec2 location_bitm
 layout(set = 0, binding = 4, std430) readonly buffer Indices { uint triangle_indices[]; };
 layout(set = 0, binding = 8, std430) writeonly buffer SampleCounts { uint sample_counts[]; };
 
+// Pop the lowest covered UV2 site. Call only while either word is nonzero.
+uint take_location_bit(inout uvec2 bits) {
+    uint word = bits.x != 0u ? 0u : 1u;
+    uint bit = word * 32u + uint(findLSB(bits[word]));
+    bits[word] &= bits[word] - 1u;
+    return bit;
+}
+
 void location(uint index, uint bit, out vec3 origin, out vec3 normal) {
     uvec4 tri = tris[triangle_indices[index * 64u + bit] - 1u];
     SampleVertex va = vertices[tri.x], vb = vertices[tri.y], vc = vertices[tri.z];
@@ -29,14 +37,15 @@ vec3 integrate(uint index) {
     if (count == 0u) return vec3(0.0);
 
     vec3 direct = vec3(0.0);
-    uvec2 bits = coverage;
-    while ((bits.x | bits.y) != 0u) {
-        uint word = bits.x != 0u ? 0u : 1u;
-        uint bit = word * 32u + uint(findLSB(bits[word]));
-        bits[word] &= bits[word] - 1u;
-        vec3 origin, normal;
-        location(index, bit, origin, normal);
-        direct += params.sun.irradiance * sunlight(origin, normal);
+    uvec2 bits;
+    if (has_sun()) {
+        bits = coverage;
+        while ((bits.x | bits.y) != 0u) {
+            uint bit = take_location_bit(bits);
+            vec3 origin, normal;
+            location(index, bit, origin, normal);
+            direct += params.sun.irradiance * sunlight(origin, normal);
+        }
     }
     if (params.max_bounces == 0u && !has_environment()) return direct / float(count);
 
@@ -55,9 +64,7 @@ vec3 integrate(uint index) {
         vec3 batch_sum = vec3(0.0);
         bits = coverage;
         while ((bits.x | bits.y) != 0u) {
-            uint word = bits.x != 0u ? 0u : 1u;
-            uint bit = word * 32u + uint(findLSB(bits[word]));
-            bits[word] &= bits[word] - 1u;
+            uint bit = take_location_bit(bits);
             vec3 origin, normal;
             location(index, bit, origin, normal);
             uint seed = sobol_hash(sobol_seed(gl_LaunchIDEXT.xy, bit + 1u) ^ sobol_hash(batch));
